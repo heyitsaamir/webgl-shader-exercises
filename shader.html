@@ -1,0 +1,478 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Water vial (shader)</title>
+<style>
+  :root { --bg: #090a0e; --hint: rgba(220, 230, 255, 0.38); }
+  html, body { margin: 0; height: 100%; background: var(--bg); overflow: hidden; }
+  canvas { display: block; touch-action: none; }
+  #hint {
+    position: fixed; left: 0; right: 0; bottom: 28px; text-align: center;
+    font: 13px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace;
+    letter-spacing: 0.08em; color: var(--hint); pointer-events: none;
+    transition: opacity 1.2s ease;
+  }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="hint">drag the vial · tap inside it</div>
+
+<script id="vs" type="x-shader/x-vertex">#version 300 es
+// One oversized triangle that covers the screen; no vertex buffers needed.
+void main() {
+  vec2 p = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2);
+  gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);
+}
+</script>
+
+<script id="fs" type="x-shader/x-fragment">#version 300 es
+precision highp float;
+
+uniform vec2  uRes;     // viewport size, CSS px
+uniform float uPxH;     // canvas height, device px
+uniform float uDPR;
+uniform vec2  uVial;    // vial bottom-centre, CSS px (y down)
+uniform float uRot, uVH, uR, uG, uLevel, uFloorY;
+uniform int   uNB, uND; // bubble / droplet counts
+uniform sampler2D uData; // row 0: [0..39] surface, [40..199] bubbles, [200..231] drops
+
+out vec4 outColor;
+
+const int N = 40, B0 = 40, D0 = 200;
+float AA;   // one device pixel, in CSS px
+vec3 col;   // colour being composited
+
+vec3 rgb(float r, float g, float b) { return vec3(r, g, b) / 255.0; }
+void blend(vec3 c, float a) { col = mix(col, c, clamp(a, 0.0, 1.0)); }
+
+// coverage of a filled shape from its signed distance
+float fillCov(float d) { return clamp(0.5 - d / AA, 0.0, 1.0); }
+// coverage of a stroke of width w centred on the d = 0 line (box-filtered)
+float band(float d, float w) {
+  float h = w * 0.5;
+  return max(0.0, min(d + AA * 0.5, h) - max(d - AA * 0.5, -h)) / AA;
+}
+// coverage of the interval [a, b] along one axis
+float span(float x, float a, float b) {
+  return max(0.0, min(x + AA * 0.5, b) - max(x - AA * 0.5, a)) / AA;
+}
+
+vec2 toLocal(vec2 w) {
+  vec2 d = vec2(w.x - uVial.x, w.y - uVial.y + uVH * 0.5);
+  float c = cos(-uRot), s = sin(-uRot);
+  return vec2(d.x * c - d.y * s, d.x * s + d.y * c - uVH * 0.5);
+}
+
+// Tube outline: two walls at x = ±r down to y = -R, then a half circle centred (0, -R).
+float sdTube(vec2 p, float r) {              // closed shape, flat top at y = -VH
+  vec2 q = vec2(abs(p.x), p.y + uR);
+  float side = q.y > 0.0 ? length(q) - r : q.x - r;
+  return max(side, -(p.y + uVH));
+}
+float udTube(vec2 p, float r) {              // open outline (for strokes)
+  vec2 q = vec2(abs(p.x), p.y + uR);
+  return q.y > 0.0 ? abs(length(q) - r) : abs(q.x - r);
+}
+float sdRRect(vec2 p, vec2 c, vec2 h, float rad) {
+  vec2 d = abs(p - c) - h + rad;
+  return length(max(d, 0.0)) + min(max(d.x, d.y), 0.0) - rad;
+}
+
+float surfH(int i) {                         // column offset + meniscus
+  float x = -uR + float(i) / float(N - 1) * 2.0 * uR;
+  return texelFetch(uData, ivec2(i, 0), 0).r - 3.2 * exp(-(uR - abs(x)) / (uR * 0.12));
+}
+vec2 surface(float x) {                      // (y, slope) of the water line at x
+  float f = clamp((x + uR) / (2.0 * uR), 0.0, 1.0) * float(N - 1);
+  int i = min(int(floor(f)), N - 2);
+  float a = surfH(i), b = surfH(i + 1);
+  return vec2(uLevel + mix(a, b, f - float(i)), (b - a) / (2.0 * uR / float(N - 1)));
+}
+vec4 waterColor(float y) {
+  float top = uLevel - uVH * 0.2;
+  float t = clamp((y - top) / -top, 0.0, 1.0);
+  vec4 c0 = vec4(rgb(110.0, 190.0, 255.0), 0.55);
+  vec4 c1 = vec4(rgb( 45.0, 120.0, 230.0), 0.62);
+  vec4 c2 = vec4(rgb( 18.0,  60.0, 160.0), 0.85);
+  return t < 0.5 ? mix(c0, c1, t * 2.0) : mix(c1, c2, (t - 0.5) * 2.0);
+}
+
+// Draws the vial at local point p. k = overall alpha (used for the reflection).
+void vialLayer(vec2 p, bool full, float k) {
+  if (abs(p.x) > uR + uG + 12.0 || p.y < -uVH - 12.0 || p.y > 4.0) return;
+
+  float ci = fillCov(sdTube(p, uR));          // inside-the-glass clip
+  blend(rgb(200.0, 220.0, 255.0), 0.025 * ci * k);
+
+  // water body
+  vec2 s = surface(p.x);
+  float norm = inversesqrt(1.0 + s.y * s.y);
+  float dv = (p.y - s.x) * norm;              // +ve below the surface
+  vec4 wc = waterColor(p.y);
+  blend(wc.rgb, wc.a * clamp(dv / AA + 0.5, 0.0, 1.0) * ci * k);
+
+  if (full && ci > 0.0) {
+    // subsurface glow band + bright surface line
+    blend(rgb(150.0, 210.0, 255.0), 0.18 * band(dv - 4.0 * norm, 7.0) * ci);
+    blend(rgb(215.0, 240.0, 255.0), 0.90 * band(dv, 1.5) * ci);
+
+    for (int i = 0; i < 160; i++) {
+      if (i >= uNB) break;
+      vec3 b = texelFetch(uData, ivec2(B0 + i, 0), 0).xyz;
+      float d = length(p - b.xy);
+      if (d > b.z + 2.0) continue;
+      blend(rgb(200.0, 235.0, 255.0), 0.12 * fillCov(d - b.z) * ci);
+      blend(rgb(210.0, 240.0, 255.0), 0.55 * band(d - b.z, 0.8) * ci);
+      blend(vec3(1.0), 0.7 * fillCov(length(p - (b.xy - 0.35 * b.z)) - 0.3 * b.z) * ci);
+    }
+    for (int i = 0; i < 32; i++) {
+      if (i >= uND) break;
+      vec3 dr = texelFetch(uData, ivec2(D0 + i, 0), 0).xyz;
+      vec2 rad = vec2(2.2, dr.z);
+      float d = (length((p - dr.xy) / rad) - 1.0) * min(rad.x, rad.y);
+      blend(rgb(150.0, 210.0, 255.0), 0.85 * fillCov(d) * ci);
+    }
+  }
+
+  // glass wall
+  float ring = fillCov(sdTube(p, uR + uG)) * (1.0 - ci);
+  float top = clamp((p.y + uVH) / AA + 0.5, 0.0, 1.0);
+  blend(rgb(220.0, 235.0, 255.0), 0.10 * ring * k);
+  blend(rgb(225.0, 238.0, 255.0), 0.42 * band(udTube(p, uR + uG), 1.4) * top * k);
+  blend(rgb(225.0, 238.0, 255.0), 0.16 * band(udTube(p, uR), 1.0) * top * k);
+
+  // rim
+  float rw = uR + uG + 4.0;
+  float rim = sdRRect(p, vec2(0.0, -uVH - 3.0), vec2(rw, 4.0), 4.0);
+  blend(rgb(220.0, 235.0, 255.0), 0.14 * fillCov(rim) * k);
+  blend(rgb(230.0, 240.0, 255.0), 0.50 * band(rim, 1.2) * k);
+
+  if (full) {
+    // highlights
+    float hx = -uR * 0.62, hw = uR * 0.2;
+    float y0 = -uVH + 16.0, y1 = -uR * 1.1;
+    float hl = fillCov(sdRRect(p, vec2(hx + hw * 0.5, (y0 + y1) * 0.5), vec2(hw * 0.5, (y1 - y0) * 0.5), hw * 0.5));
+    blend(vec3(1.0), 0.28 * clamp(1.0 - abs(2.0 * (p.x - hx) / hw - 1.0), 0.0, 1.0) * hl);
+    y0 = -uVH + 24.0; y1 = -uR * 1.3;
+    float hr = fillCov(sdRRect(p, vec2(uR * 0.68 + 1.0, (y0 + y1) * 0.5), vec2(1.0, (y1 - y0) * 0.5), 1.0));
+    blend(vec3(1.0), 0.14 * hr);
+
+    // graduation marks
+    float stp = (uVH - uR * 1.6) / 12.0;
+    float kf = floor((-uR * 1.2 - p.y) / stp + 0.5);
+    if (kf >= 1.0 && kf <= 11.0) {
+      float y = -uR * 1.2 - kf * stp;
+      float x0 = uR * (mod(kf, 2.0) == 1.0 ? 0.55 : 0.3);
+      blend(rgb(225.0, 238.0, 255.0), 0.2 * band(p.y - y, 1.0) * span(p.x, x0, uR * 0.85));
+    }
+  }
+}
+
+void main() {
+  AA = 1.0 / uDPR;
+  vec2 p = vec2(gl_FragCoord.x, uPxH - gl_FragCoord.y) / uDPR;
+  col = rgb(9.0, 10.0, 14.0);
+
+  // reflection on the floor
+  vialLayer(toLocal(vec2(p.x, 2.0 * uFloorY - p.y)), false, 0.13);
+  float below = clamp((p.y - uFloorY) / AA + 0.5, 0.0, 1.0);
+  blend(rgb(9.0, 10.0, 14.0), clamp((p.y - uFloorY) / (uVH * 0.55), 0.0, 1.0) * below);
+
+  // soft spotlight
+  vec2 sc = vec2(uVial.x, uVial.y - uVH * 0.5);
+  blend(rgb(70.0, 110.0, 190.0), 0.10 * (1.0 - clamp(length(p - sc) / (uVH * 1.3), 0.0, 1.0)));
+
+  // floor line
+  blend(rgb(200.0, 215.0, 255.0), 0.10 * (1.0 - abs(2.0 * p.x / uRes.x - 1.0)) * span(p.y, uFloorY, uFloorY + 1.0));
+
+  // blue glow where the vial meets the floor
+  float lift = clamp(1.0 - (uFloorY - uVial.y) / 200.0, 0.0, 1.0);
+  float gt = length(vec2(p.x - uVial.x, (p.y - uFloorY) / 0.22)) / (uR * 3.2);
+  blend(rgb(80.0, 150.0, 255.0), 0.28 * lift * max(0.0, 1.0 - gt));
+
+  vialLayer(toLocal(p), true, 1.0);
+  outColor = vec4(col, 1.0);
+}
+</script>
+
+<script>
+(() => {
+  const cvs = document.getElementById('c');
+  const hint = document.getElementById('hint');
+  const gl = cvs.getContext('webgl2', { antialias: false, alpha: false });
+  if (!gl) { hint.textContent = 'WebGL2 is not available in this browser'; return; }
+
+  // ---------- layout ----------
+  let W, H, DPR, floorY, VH, R, G, levelY;
+  const N = 40;                         // surface columns
+  const ys = new Float32Array(N);       // surface offset (y-down, px)
+  const vs = new Float32Array(N);       // surface velocity
+  const Ld = new Float32Array(N), Rd = new Float32Array(N);
+  const xs = new Float32Array(N);       // column x (local)
+
+  // vial: (x, y) = bottom-centre in world space
+  const vial = { x: 0, y: 0, vx: 0, vy: 0, pvx: 0, pvy: 0, rot: 0, rotV: 0, held: false };
+  let bubbles = [], drops = [];
+  let frame = 0, first = true;
+
+  function resize() {
+    DPR = Math.min(window.devicePixelRatio || 1, 2);
+    W = innerWidth; H = innerHeight;
+    cvs.width = W * DPR; cvs.height = H * DPR;
+    cvs.style.width = W + 'px'; cvs.style.height = H + 'px';
+    gl.viewport(0, 0, cvs.width, cvs.height);
+    floorY = H * 0.8;
+    VH = Math.min(400, H * 0.56);
+    R = Math.max(26, VH * 0.11);        // inner radius
+    G = Math.max(2.5, R * 0.09);        // glass thickness
+    levelY = -VH * 0.58;                // resting water line
+    for (let i = 0; i < N; i++) xs[i] = -R + (i / (N - 1)) * 2 * R;
+    if (first) { vial.x = W / 2; vial.y = floorY; first = false; }
+    vial.x = Math.min(Math.max(vial.x, R + 16), W - R - 16);
+    if (!vial.held) vial.y = floorY;
+  }
+  addEventListener('resize', resize);
+  resize();
+
+  // ---------- helpers ----------
+  const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+  function surfaceAt(x) {
+    const f = clamp((x + R) / (2 * R), 0, 1) * (N - 1);
+    const i = Math.floor(f), t = f - i;
+    const a = ys[i], b = ys[Math.min(i + 1, N - 1)];
+    return levelY + a + (b - a) * t;
+  }
+  function impulse(x, amount, width = 3) {
+    const c = clamp((x + R) / (2 * R), 0, 1) * (N - 1);
+    for (let i = 0; i < N; i++) {
+      const d = (i - c) / width;
+      vs[i] += amount * Math.exp(-d * d);
+    }
+  }
+  function spawnBubble(x, y, r) {
+    bubbles.push({ x, y, r: r ?? 0.8 + Math.random() * 2.2, vy: -0.2 - Math.random() * 0.3,
+      ph: Math.random() * 6.28, wob: 0.2 + Math.random() * 0.4 });
+  }
+  // world -> vial-local (must match toLocal in the shader)
+  function toLocal(px, py) {
+    let x = px - vial.x, y = py - vial.y + VH / 2;
+    const c = Math.cos(-vial.rot), s = Math.sin(-vial.rot);
+    return { x: x * c - y * s, y: x * s + y * c - VH / 2 };
+  }
+  function hitVial(l) { return Math.abs(l.x) < R + G + 10 && l.y > -VH - 14 && l.y < 6; }
+
+  // ---------- input ----------
+  const ptr = { x: 0, y: 0, down: false, sx: 0, sy: 0, moved: false, gx: 0, gy: 0, t: 0 };
+  cvs.addEventListener('pointerdown', e => {
+    const l = toLocal(e.clientX, e.clientY);
+    if (!hitVial(l)) return;
+    cvs.setPointerCapture(e.pointerId);
+    Object.assign(ptr, { x: e.clientX, y: e.clientY, sx: e.clientX, sy: e.clientY,
+      down: true, moved: false, gx: e.clientX - vial.x, gy: e.clientY - vial.y, t: performance.now() });
+    vial.held = true;
+    hint.style.opacity = 0;
+  });
+  cvs.addEventListener('pointermove', e => {
+    ptr.x = e.clientX; ptr.y = e.clientY;
+    if (ptr.down && Math.hypot(ptr.x - ptr.sx, ptr.y - ptr.sy) > 5) ptr.moved = true;
+    if (!ptr.down) cvs.style.cursor = hitVial(toLocal(ptr.x, ptr.y)) ? 'grab' : 'default';
+    else cvs.style.cursor = 'grabbing';
+  });
+  const release = e => {
+    if (!ptr.down) return;
+    ptr.down = false; vial.held = false;
+    cvs.style.cursor = 'grab';
+    if (!ptr.moved && performance.now() - ptr.t < 400) tap(toLocal(e.clientX, e.clientY));
+  };
+  cvs.addEventListener('pointerup', release);
+  cvs.addEventListener('pointercancel', release);
+
+  function tap(l) {
+    const x = clamp(l.x, -R + 3, R - 3);
+    if (l.y > surfaceAt(x)) {
+      // tap in the water: stir + bubbles
+      impulse(x, 5);
+      for (let i = 0; i < 10; i++) spawnBubble(x + (Math.random() - 0.5) * 8, Math.min(l.y, -R * 0.3) + (Math.random() - 0.5) * 8);
+    } else {
+      // tap above the water: let a droplet fall
+      drops.push({ x, y: Math.max(l.y, -VH + 8), vy: 0 });
+    }
+  }
+
+  // ---------- simulation (unchanged from the Canvas 2D version) ----------
+  function step() {
+    frame++;
+    // vial motion
+    if (vial.held) {
+      const tx = clamp(ptr.x - ptr.gx, R + 16, W - R - 16);
+      const ty = clamp(ptr.y - ptr.gy, VH + 30, floorY);
+      const nx = vial.x + (tx - vial.x) * 0.3, ny = vial.y + (ty - vial.y) * 0.3;
+      vial.vx = nx - vial.x; vial.vy = ny - vial.y;
+      vial.x = nx; vial.y = ny;
+    } else {
+      vial.vy += 0.9;
+      vial.x += vial.vx; vial.y += vial.vy;
+      if (vial.x < R + 16 || vial.x > W - R - 16) { vial.x = clamp(vial.x, R + 16, W - R - 16); vial.vx *= -0.4; }
+      if (vial.y >= floorY) {
+        const impact = vial.vy;
+        vial.y = floorY;
+        if (impact > 2.5) {
+          for (let i = 0; i < N; i++) vs[i] += (Math.random() - 0.5) * impact * 0.7;
+          vial.rotV += (Math.random() - 0.5) * impact * 0.006;
+          for (let i = 0; i < Math.min(impact * 1.5, 30); i++)
+            spawnBubble((Math.random() - 0.5) * R * 1.4, -R * (0.3 + Math.random() * 0.8));
+          vial.vy = -impact * 0.22;
+        } else vial.vy = 0;
+        vial.vx *= 0.82;
+      }
+    }
+    const ax = vial.vx - vial.pvx;
+    vial.pvx = vial.vx; vial.pvy = vial.vy;
+
+    // pendulum-ish tilt while carried, wobble back to upright
+    const onFloor = !vial.held && vial.y >= floorY - 0.5;
+    const target = vial.held ? clamp(vial.vx * 0.03, -0.45, 0.45) : 0;
+    vial.rotV += (target - vial.rot) * (onFloor ? 0.12 : 0.06);
+    vial.rotV *= 0.84;
+    vial.rot += vial.rotV;
+
+    // water: each column springs toward the tilted "level" line, neighbours spread waves
+    const slope = clamp(-Math.tan(vial.rot) + ax * 0.09, -1.4, 1.4);
+    const K = 0.018, DAMP = 0.986, SP = 0.13;
+    for (let i = 0; i < N; i++) {
+      vs[i] += (xs[i] * slope - ys[i]) * K;
+      vs[i] *= DAMP;
+      ys[i] += vs[i];
+    }
+    for (let p = 0; p < 4; p++) {
+      for (let i = 0; i < N; i++) {
+        if (i > 0)     { Ld[i] = SP * (ys[i] - ys[i - 1]); vs[i - 1] += Ld[i]; }
+        if (i < N - 1) { Rd[i] = SP * (ys[i] - ys[i + 1]); vs[i + 1] += Rd[i]; }
+      }
+      for (let i = 0; i < N; i++) {
+        if (i > 0)     ys[i - 1] += Ld[i];
+        if (i < N - 1) ys[i + 1] += Rd[i];
+      }
+    }
+    // conserve volume and keep the surface inside the glass
+    let mean = 0;
+    for (let i = 0; i < N; i++) mean += ys[i];
+    mean /= N;
+    const lim = VH * 0.36;
+    for (let i = 0; i < N; i++) ys[i] = clamp(ys[i] - mean, -lim, lim);
+
+    // ambient life
+    if (Math.random() < 0.3) vs[(Math.random() * N) | 0] += (Math.random() - 0.5) * 0.05;
+    if (frame % 70 === 0 && Math.random() < 0.8)
+      spawnBubble((Math.random() - 0.5) * R * 1.2, -R * 0.35, 0.6 + Math.random() * 1.2);
+
+    // bubbles
+    for (let i = bubbles.length - 1; i >= 0; i--) {
+      const b = bubbles[i];
+      b.vy = Math.max(b.vy - 0.025, -1.6 - b.r * 0.25);
+      b.y += b.vy;
+      b.ph += 0.12;
+      b.x = clamp(b.x + Math.sin(b.ph) * b.wob - ax * 0.4, -R + b.r + 1, R - b.r - 1);
+      if (b.y - b.r < surfaceAt(b.x)) { impulse(b.x, -0.25 * b.r, 1.2); bubbles.splice(i, 1); }
+    }
+    if (bubbles.length > 160) bubbles.splice(0, bubbles.length - 160);
+
+    // droplets
+    for (let i = drops.length - 1; i >= 0; i--) {
+      const d = drops[i];
+      d.vy += 0.35; d.y += d.vy;
+      if (d.y > surfaceAt(d.x)) {
+        impulse(d.x, d.vy * 0.9, 1.6);
+        for (let k = 0; k < 4; k++) spawnBubble(d.x + (Math.random() - 0.5) * 5, d.y + 6 + Math.random() * 8, 0.6 + Math.random());
+        drops.splice(i, 1);
+      }
+    }
+  }
+
+  // ---------- WebGL renderer ----------
+  // State goes to the GPU as one 256x1 float texture:
+  //   texels 0..39 surface offsets, 40..199 bubbles (x, y, r), 200..231 droplets (x, y, ry)
+  const TEX_W = 256, B0 = 40, MAX_B = 160, D0 = 200, MAX_D = 32;
+  const data = new Float32Array(TEX_W * 4);
+  let prog, tex, U = {};
+
+  function compile(type, src) {
+    const s = gl.createShader(type);
+    gl.shaderSource(s, src);
+    gl.compileShader(s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
+    return s;
+  }
+  function initGL() {
+    prog = gl.createProgram();
+    gl.attachShader(prog, compile(gl.VERTEX_SHADER, document.getElementById('vs').textContent));
+    gl.attachShader(prog, compile(gl.FRAGMENT_SHADER, document.getElementById('fs').textContent));
+    gl.linkProgram(prog);
+    if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(prog));
+    gl.useProgram(prog);
+    for (const n of ['uRes', 'uPxH', 'uDPR', 'uVial', 'uRot', 'uVH', 'uR', 'uG', 'uLevel', 'uFloorY', 'uNB', 'uND', 'uData'])
+      U[n] = gl.getUniformLocation(prog, n);
+
+    tex = gl.createTexture();
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, TEX_W, 1, 0, gl.RGBA, gl.FLOAT, null);
+    gl.uniform1i(U.uData, 0);
+    gl.viewport(0, 0, cvs.width, cvs.height);
+  }
+  cvs.addEventListener('webglcontextlost', e => e.preventDefault());
+  cvs.addEventListener('webglcontextrestored', initGL);
+  initGL();
+
+  function draw() {
+    if (gl.isContextLost()) return;
+    data.fill(0);
+    for (let i = 0; i < N; i++) data[i * 4] = ys[i];
+    const nb = Math.min(bubbles.length, MAX_B);
+    for (let i = 0; i < nb; i++) {
+      const b = bubbles[i], o = (B0 + i) * 4;
+      data[o] = b.x; data[o + 1] = b.y; data[o + 2] = b.r;
+    }
+    const nd = Math.min(drops.length, MAX_D);
+    for (let i = 0; i < nd; i++) {
+      const d = drops[i], o = (D0 + i) * 4;
+      data[o] = d.x; data[o + 1] = d.y; data[o + 2] = 2.2 + Math.min(d.vy * 0.3, 3);
+    }
+    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, TEX_W, 1, gl.RGBA, gl.FLOAT, data);
+
+    gl.uniform2f(U.uRes, W, H);
+    gl.uniform1f(U.uPxH, cvs.height);
+    gl.uniform1f(U.uDPR, DPR);
+    gl.uniform2f(U.uVial, vial.x, vial.y);
+    gl.uniform1f(U.uRot, vial.rot);
+    gl.uniform1f(U.uVH, VH);
+    gl.uniform1f(U.uR, R);
+    gl.uniform1f(U.uG, G);
+    gl.uniform1f(U.uLevel, levelY);
+    gl.uniform1f(U.uFloorY, floorY);
+    gl.uniform1i(U.uNB, nb);
+    gl.uniform1i(U.uND, nd);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+  }
+
+  // ---------- loop ----------
+  let last = performance.now(), acc = 0;
+  function loop(now) {
+    acc = Math.min(acc + (now - last), 70);
+    last = now;
+    while (acc >= 1000 / 60) { step(); acc -= 1000 / 60; }
+    draw();
+    requestAnimationFrame(loop);
+  }
+  requestAnimationFrame(loop);
+})();
+</script>
+</body>
+</html>

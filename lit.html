@@ -1,0 +1,1019 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Water vial (lit)</title>
+<style>
+  :root { --bg: #090a0e; --hint: rgba(220, 230, 255, 0.38); }
+  html, body { margin: 0; height: 100%; background: var(--bg); overflow: hidden; }
+  canvas { display: block; touch-action: none; }
+  #hint {
+    position: fixed; left: 0; right: 0; bottom: 28px; text-align: center;
+    font: 13px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace;
+    letter-spacing: 0.08em; color: var(--hint); pointer-events: none;
+    transition: opacity 1.2s ease;
+  }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="hint">drag · tap · tap twice to crack · move to light</div>
+
+<script id="vs" type="x-shader/x-vertex">#version 300 es
+// One oversized triangle that covers the screen; no vertex buffers needed.
+void main() {
+  vec2 p = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2);
+  gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);
+}
+</script>
+
+<script id="fs" type="x-shader/x-fragment">#version 300 es
+precision highp float;
+
+uniform vec2  uRes;     // viewport size, CSS px
+uniform float uPxH;     // canvas height, device px
+uniform float uDPR;
+uniform vec2  uVial;    // vial bottom-centre, CSS px (y down)
+uniform float uRot, uVH, uR, uG, uLevel, uFloorY;
+uniform vec2  uLight;   // light position on screen, CSS px (it hangs LZ px in front of the scene)
+uniform int   uNB, uND; // bubble / droplet counts
+uniform int   uNC;      // visible crack segments
+uniform vec4  uKnock;   // last knock on the glass: local x, y, age (s)
+uniform int   uNS, uNP; // seeping drops on the glass / puddles on the floor
+uniform sampler2D uData; // row 0: [0..39] surface, [40..199] bubbles, [200..231] drops
+                         //        [240..367] seep drops, 2 texels each: (x, y, r, fade), (trail start x, y)
+                         //        [400..415] puddles, 2 texels each: (world x, radius, seed, ripple age), (drip x)
+                         // row 1: crack segments (x1, y1, x2, y2); row 2: (width, visibility, dir angles)
+
+out vec4 outColor;
+
+const int   N = 40, B0 = 40, D0 = 200;
+const float TILT = 0.16;    // we look down on the vial slightly: squash of round openings/surfaces
+const float LZ   = 380.0;   // light distance in front of the scene plane
+const float BGZ  = 420.0;   // backdrop distance behind the vial (drives refraction)
+const float IOR_WATER = 1.33;
+const vec3  LIGHT = vec3(1.0, 0.94, 0.84);
+const vec3  BG = vec3(9.0, 10.0, 14.0) / 255.0;
+const vec3  V = vec3(0.0, 0.0, 1.0);   // towards the viewer
+
+float AA;   // one device pixel, in CSS px
+vec3 col;   // colour being composited
+
+vec3 rgb(float r, float g, float b) { return vec3(r, g, b) / 255.0; }
+void blend(vec3 c, float a) { col = mix(col, c, clamp(a, 0.0, 1.0)); }
+
+// ---------- coverage helpers ----------
+float fillCov(float d) { return clamp(0.5 - d / AA, 0.0, 1.0); }
+float band(float d, float w) {          // stroke of width w centred on d = 0
+  float h = w * 0.5;
+  return max(0.0, min(d + AA * 0.5, h) - max(d - AA * 0.5, -h)) / AA;
+}
+float span(float x, float a, float b) { // interval [a, b] along one axis
+  return max(0.0, min(x + AA * 0.5, b) - max(x - AA * 0.5, a)) / AA;
+}
+
+// ---------- frames ----------
+vec2 toLocal(vec2 w) {
+  vec2 d = vec2(w.x - uVial.x, w.y - uVial.y + uVH * 0.5);
+  float c = cos(-uRot), s = sin(-uRot);
+  return vec2(d.x * c - d.y * s, d.x * s + d.y * c - uVH * 0.5);
+}
+vec2 fromLocal(vec2 l) {
+  vec2 d = vec2(l.x, l.y + uVH * 0.5);
+  float c = cos(uRot), s = sin(uRot);
+  return vec2(d.x * c - d.y * s + uVial.x, d.x * s + d.y * c + uVial.y - uVH * 0.5);
+}
+
+// ---------- shapes ----------
+float sdTube(vec2 p, float r) {          // U shape, flat top at y = -VH
+  vec2 q = vec2(abs(p.x), p.y + uR);
+  float side = q.y > 0.0 ? length(q) - r : q.x - r;
+  return max(side, -(p.y + uVH));
+}
+float udTube(vec2 p, float r) {          // open U outline
+  vec2 q = vec2(abs(p.x), p.y + uR);
+  return q.y > 0.0 ? abs(length(q) - r) : abs(q.x - r);
+}
+float sdEllipse(vec2 p, vec2 c, vec2 r) {
+  vec2 d = p - c;
+  float k0 = length(d / r), k1 = length(d / (r * r));
+  return k0 * (k0 - 1.0) / max(k1, 1e-5);
+}
+
+// ---------- water surface ----------
+float surfH(int i) {                     // column offset + meniscus
+  float x = -uR + float(i) / float(N - 1) * 2.0 * uR;
+  return texelFetch(uData, ivec2(i, 0), 0).r - 3.2 * exp(-(uR - abs(x)) / (uR * 0.12));
+}
+vec2 surface(float x) {                  // (y, slope) of the water line at x
+  float f = clamp((x + uR) / (2.0 * uR), 0.0, 1.0) * float(N - 1);
+  int i = min(int(floor(f)), N - 2);
+  float a = surfH(i), b = surfH(i + 1);
+  return vec2(uLevel + mix(a, b, f - float(i)), (b - a) / (2.0 * uR / float(N - 1)));
+}
+
+// ---------- lighting ----------
+float fresnel(float cosT, float f0) { return f0 + (1.0 - f0) * pow(1.0 - clamp(cosT, 0.0, 1.0), 5.0); }
+
+// The key light acts like a tall soft box for reflections: squash its vertical
+// offset so round glass picks up a long vertical streak, not a single dot.
+vec3 specDir(vec3 L) { return normalize(vec3(L.x, L.y * 0.08, L.z)); }
+
+// What a mirror direction r "sees": a dark room, faint side fill, and the light.
+vec3 env(vec3 r, vec3 Ls) {
+  float rl = max(dot(r, Ls), 0.0);
+  vec3 c = vec3(0.05, 0.06, 0.085) + vec3(0.16, 0.20, 0.28) * pow(abs(r.x), 6.0);
+  return c + LIGHT * (24.0 * pow(rl, 260.0) + 1.3 * pow(rl, 18.0));
+}
+
+// The wall and floor behind everything (also what refraction looks at).
+vec3 backdrop(vec2 p) {
+  vec2 d = p - uLight;
+  vec3 c = BG + LIGHT * 0.055 * exp(-dot(d, d) / (2.0 * 190.0 * 190.0));
+  float fl = p.y - uFloorY;
+  if (fl > -1.0) {
+    float h = max(uFloorY - uLight.y, 40.0);
+    float px = (p.x - uLight.x) / (h * 1.1 + 80.0);
+    float pool = exp(-px * px);
+    c += LIGHT * 0.035 * pool * exp(-max(fl, 0.0) / 45.0) * clamp(fl / AA + 0.5, 0.0, 1.0);
+    c = mix(c, rgb(200.0, 215.0, 255.0),
+            (0.04 + 0.16 * pool) * (1.0 - abs(2.0 * p.x / uRes.x - 1.0)) * span(p.y, uFloorY, uFloorY + 1.0));
+  }
+  return c;
+}
+
+// ---------- stopper (cork) ----------
+float stopIn()  { return uR * 0.7; }          // depth it sits inside the tube
+float stopOut() { return uR * 0.85; }         // height it sticks out above the rim
+float stopTopR() { return uR + uG + 5.0; }    // radius of its top face
+float stopR(float y) {                        // radius of the outside part at height y
+  float yTop = -uVH - stopOut();
+  return mix(stopTopR(), uR + 0.5, clamp((y - yTop) / stopOut(), 0.0, 1.0));
+}
+float hash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
+float vnoise(vec2 p) {
+  vec2 i = floor(p), f = fract(p);
+  f = f * f * (3.0 - 2.0 * f);
+  return mix(mix(hash(i), hash(i + vec2(1, 0)), f.x), mix(hash(i + vec2(0, 1)), hash(i + vec2(1, 1)), f.x), f.y);
+}
+vec3 corkTex(vec2 uv) {
+  float n = vnoise(uv * 0.35) * 0.5 + vnoise(uv * 0.9) * 0.3 + vnoise(uv * 2.2) * 0.2;
+  vec3 c = mix(rgb(150.0, 104.0, 62.0), rgb(200.0, 154.0, 104.0), n);
+  float pits = smoothstep(0.72, 0.82, vnoise(uv * 0.6 + 17.0));
+  return mix(c, rgb(70.0, 44.0, 26.0), pits * 0.7);
+}
+vec3 corkLit(vec3 base, vec3 n, vec3 L) {     // matte: mostly diffuse, faint sheen
+  float rl = max(dot(reflect(-V, n), L), 0.0);
+  return base * (0.16 + 0.9 * max(dot(n, L), 0.0)) * mix(vec3(1.0), LIGHT, 0.6) + LIGHT * 0.05 * pow(rl, 12.0);
+}
+
+// ---------- cracks ----------
+float sdSeg(vec2 p, vec2 a, vec2 b) {
+  vec2 pa = p - a, ba = b - a;
+  float h = clamp(dot(pa, ba) / max(dot(ba, ba), 1e-6), 0.0, 1.0);
+  return length(pa - ba * h);
+}
+// Fractures in the front glass, lit as real surfaces.
+// A crack is a thin plane cutting through the wall: it contains the glass
+// surface normal n and the crack's direction t along the curved surface, so its
+// own normal is m = t x n. From that plane:
+//  - a rough (hackled) fracture surface scatters light when m lines up with the
+//    half-vector between light and eye: a broad glint;
+//  - a smooth fracture acts as a mirror: a sharp glint when reflect(eye, m) hits
+//    the light, stronger at grazing angles (Fresnel);
+//  - the face spans the wall thickness, from the surface line inward along -n,
+//    so it projects as a hairline where the tube faces you and as a wider band
+//    near the sides, where you see the face more openly.
+// Everywhere, the air gap itself reads as a faint dark hairline.
+// ws.x = width, ws.y = visibility along the crack.
+vec3 cracks(vec3 c, vec2 p, vec3 Ll) {
+  float Ro = uR + uG;
+  float dark = 0.0, best = 0.0, hue = 0.0;
+  for (int i = 0; i < 512; i++) {
+    if (i >= uNC) break;
+    vec4 sg = texelFetch(uData, ivec2(i, 1), 0);
+    vec2 ab = sg.zw - sg.xy;
+    float h = clamp(dot(p - sg.xy, ab) / max(dot(ab, ab), 1e-6), 0.0, 1.0);
+    vec2 cp = sg.xy + ab * h;
+    if (length(p - cp) > uG + 3.0) continue;
+    vec4 ws = texelFetch(uData, ivec2(i, 2), 0);   // width, visibility, start/end direction angles
+
+    // surface frame where the crack is
+    bool cap = cp.y + uR > 0.0;
+    vec2 q = vec2(cp.x, max(cp.y + uR, 0.0));
+    float zs = sqrt(max(Ro * Ro - dot(q, q), 1.0));
+    vec3 n = vec3(q, zs) / Ro;
+    // crack direction, blended smoothly from one joint to the next
+    vec2 tq = normalize(mix(vec2(cos(ws.z), sin(ws.z)), vec2(cos(ws.w), sin(ws.w)), h) + 1e-5);
+    vec3 t = normalize(vec3(tq, -(q.x * tq.x + (cap ? q.y * tq.y : 0.0)) / zs));
+    vec3 m = normalize(cross(t, n));
+    m *= m.z < 0.0 ? -1.0 : 1.0;                 // the face turned towards us
+
+    vec3 L = normalize(Ll - vec3(cp, zs));
+    float rough  = pow(abs(dot(m, normalize(L + V))), 8.0);
+    float mirror = pow(max(dot(reflect(-V, m), L), 0.0), 60.0) * fresnel(m.z, 0.04);
+    float rad = 0.10 + 1.3 * rough + 5.0 * mirror;
+
+    // the face: the segment swept inward through the wall (a parallelogram),
+    // so consecutive segments join into one continuous ribbon
+    vec2 mid = sg.xy + ab * 0.5;
+    vec2 qm = vec2(mid.x, max(mid.y + uR, 0.0));
+    vec2 sw = -qm / Ro * uG;                         // inward sweep, projected
+    float det = ab.x * sw.y - ab.y * sw.x;
+    float face = band(length(p - cp), ws.x * 0.9);   // at least a hairline
+    if (abs(det) > 1e-3) {
+      vec2 d = p - sg.xy;
+      float u = (d.x * sw.y - d.y * sw.x) / det;
+      float v = (ab.x * d.y - ab.y * d.x) / det;
+      float hgt = abs(det) / length(ab);             // face width on screen
+      if (u > -0.02 && u < 1.02)
+        face = max(face, fillCov(max(-v, v - 1.0) * hgt - ws.x * 0.45));
+    }
+    float a = face * ws.y * min(rad, 1.5);
+    dark = max(dark, band(length(p - cp), ws.x) * ws.y);
+    if (a > best) { best = a; hue = fract(dot(cp, vec2(0.013, 0.021)) + m.x * 0.5); }
+  }
+  c *= 1.0 - 0.4 * dark;
+  vec3 iri = 0.5 + 0.5 * cos(6.2832 * (hue + vec3(0.0, 0.33, 0.67)));   // faint thin-film colour
+  vec3 tint = mix(mix(vec3(0.85, 0.92, 1.0), LIGHT, 0.6), iri, 0.15);
+  return mix(c, tint, clamp(best, 0.0, 1.0));
+}
+
+// ---------- leaking water on the outside of the glass ----------
+// Each seep drop is a tiny water lens: bluish body, darker rim, a highlight on
+// the side facing the light. Behind it, the wet trail it left on the glass.
+vec3 seeps(vec3 c, vec2 p, vec3 Ll) {
+  for (int i = 0; i < 64; i++) {
+    if (i >= uNS) break;
+    vec4 a = texelFetch(uData, ivec2(240 + 2 * i, 0), 0);
+    vec2 st = texelFetch(uData, ivec2(241 + 2 * i, 0), 0).xy;
+    float dt = sdSeg(p, st, a.xy);
+    if (dt > 6.0) continue;
+    float wet = band(dt, 1.4) * 0.35 * a.w;
+    c = mix(c, c * 1.25 + rgb(40.0, 80.0, 140.0) * 0.12, wet);
+    if (a.z > 0.1) {
+      float dd = length(p - a.xy) - a.z;
+      c = mix(c, rgb(110.0, 175.0, 240.0) * 0.55 + c * 0.45, 0.85 * fillCov(dd));
+      c *= 1.0 - 0.35 * band(dd + 0.3, 0.8);
+      vec2 hp = a.xy + normalize(Ll.xy - a.xy + 1e-4) * a.z * 0.45;
+      c = mix(c, LIGHT, 0.9 * fillCov(length(p - hp) - a.z * 0.3));
+    }
+  }
+  return c;
+}
+
+// ---------- vial contents ----------
+// Water column as a lens: trace the view ray through the cylinder (sphere in the
+// rounded bottom) with refraction in and out, then look up the backdrop.
+vec3 waterBody(vec2 p, vec2 q, float zi, vec3 Ll) {
+  vec3 o = vec3(q, zi);                        // hit point relative to the axis / cap centre
+  vec3 n = o / uR;
+  vec3 d1 = refract(vec3(0.0, 0.0, -1.0), n, 1.0 / IOR_WATER);
+  float t = -2.0 * dot(o, d1);                 // distance to the far side
+  vec3 E = vec3(p, zi) + t * d1;
+  vec3 nE = (o + t * d1) / uR;
+  vec3 d2 = refract(d1, -nE, IOR_WATER);
+  vec3 behind = BG;
+  if (dot(d2, d2) > 1e-4) {
+    float t2 = (-BGZ - E.z) / min(d2.z, -0.05);
+    behind = backdrop(fromLocal(E.xy + t2 * d2.xy));
+  }
+  vec3 T = exp(-t * vec3(0.022, 0.0075, 0.0028));        // blue-ish absorption
+  vec3 L = normalize(Ll - vec3(p, zi));
+  float lit = 0.5 + 0.5 * max(dot(n, L), 0.0);            // lit side glows more
+  float depth = clamp((p.y - uLevel) / -uLevel, 0.0, 1.0);
+  vec3 scatter = mix(rgb(80.0, 170.0, 255.0), rgb(18.0, 56.0, 160.0), depth) * lit;
+  return behind * T + scatter * (1.0 - exp(-t * 0.03));
+}
+
+// The top of the water, seen slightly from above as a thin ellipse.
+vec3 waterTop(vec2 p, vec2 s, vec3 Ll) {
+  vec3 nS = normalize(vec3(s.y, -1.0, 0.0));
+  vec3 L = normalize(Ll - vec3(p, 0.0));
+  vec3 Hv = normalize(L + normalize(vec3(0.0, -TILT, 1.0)));
+  vec3 c = rgb(70.0, 150.0, 240.0) * (0.45 + 0.4 * max(dot(nS, L), 0.0));
+  return c + LIGHT * 0.9 * pow(max(dot(nS, Hv), 0.0), 40.0);
+}
+
+vec3 interior(vec2 p, vec2 q, float zi, bool full, vec3 Ll) {
+  vec3 c = backdrop(fromLocal(p - q / uR * uG * 3.0)) + vec3(0.008, 0.010, 0.014);  // air
+
+  float e = uR * TILT * sqrt(max(1.0 - p.x * p.x / (uR * uR), 0.0));
+  float sIn = clamp((-uVH + stopIn() + e - p.y) / AA + 0.5, 0.0, 1.0);   // stopper inside the tube
+  if (sIn > 0.0) {
+    float u = clamp(p.x / uR, -1.0, 1.0);
+    vec3 ns = vec3(u, 0.0, sqrt(1.0 - u * u));
+    vec3 ck = corkLit(corkTex(vec2(asin(u) * uR, p.y)), ns, normalize(Ll - vec3(p, ns.z * uR)));
+    c = mix(c, ck * 0.75, sIn);
+  }
+
+  vec2 s = surface(p.x);
+  float norm = inversesqrt(1.0 + s.y * s.y);
+  float dFront = (p.y - (s.x + e)) * norm;   // +ve: below the near edge of the surface
+  float dBack  = (p.y - (s.x - e)) * norm;   // +ve: below the far edge
+  float wBack  = clamp(dBack / AA + 0.5, 0.0, 1.0);
+  float wFront = clamp(dFront / AA + 0.5, 0.0, 1.0);
+  if (wBack > 0.0)  c = mix(c, waterTop(p, s, Ll), wBack);
+  if (wFront > 0.0) c = mix(c, waterBody(p, q, zi, Ll), wFront);
+  c = mix(c, vec3(0.75, 0.88, 1.0), 0.30 * band(dBack, 1.0));
+  c = mix(c, vec3(0.86, 0.95, 1.0), 0.85 * band(dFront, 1.3));
+  c = mix(c, rgb(150.0, 210.0, 255.0), 0.12 * band(dFront - 4.0, 6.0));
+
+  if (full) {
+    for (int i = 0; i < 160; i++) {
+      if (i >= uNB) break;
+      vec3 b = texelFetch(uData, ivec2(B0 + i, 0), 0).xyz;
+      float d = length(p - b.xy);
+      if (d > b.z + 2.0) continue;
+      vec2 toL = normalize(Ll.xy - b.xy);
+      c = mix(c, rgb(200.0, 235.0, 255.0), 0.10 * fillCov(d - b.z));
+      c = mix(c, rgb(210.0, 240.0, 255.0), 0.50 * band(d - b.z, 0.8));
+      c = mix(c, LIGHT, 0.85 * fillCov(length(p - (b.xy + toL * 0.4 * b.z)) - 0.3 * b.z));
+    }
+    for (int i = 0; i < 32; i++) {
+      if (i >= uND) break;
+      vec3 dr = texelFetch(uData, ivec2(D0 + i, 0), 0).xyz;
+      vec2 rad = vec2(2.2, dr.z);
+      float d = (length((p - dr.xy) / rad) - 1.0) * min(rad.x, rad.y);
+      c = mix(c, rgb(150.0, 210.0, 255.0), 0.85 * fillCov(d));
+      c = mix(c, LIGHT, 0.7 * fillCov(length(p - dr.xy - normalize(Ll.xy - dr.xy) * 0.9) - 0.7));
+    }
+  }
+  return c;
+}
+
+// ---------- the vial ----------
+// Returns colour and coverage at local point p, lit by a light at local position Ll.
+vec4 shadeVial(vec2 p, bool full, vec3 Ll) {
+  float Ro = uR + uG;
+  float yTop = -uVH - stopOut(), rt = stopTopR();
+  if (abs(p.x) > Ro + 14.0 || p.y < yTop - rt * TILT - 4.0 || p.y > 4.0) return vec4(0.0);
+  vec2 rimC = vec2(0.0, -uVH);
+  vec2 rimR = vec2(Ro + 3.0, (Ro + 3.0) * TILT);
+  float sdRim = sdEllipse(p, rimC, rimR);
+  // stopper outside the glass: tapered side down to where it enters the opening, plus its top face
+  float eR = uR * TILT * sqrt(max(1.0 - p.x * p.x / (uR * uR), 0.0));
+  float rY = stopR(p.y);
+  float sdSide = max(abs(p.x) - rY, max(yTop - p.y, p.y - (-uVH + eR)));
+  float sdCap = sdEllipse(p, vec2(0.0, yTop), vec2(rt, rt * TILT));
+  float cov = fillCov(min(min(sdTube(p, Ro), sdRim), min(sdSide, sdCap)));
+  if (cov <= 0.0) return vec4(0.0);
+
+  // 3D shape: cylinder above the bottom cap, sphere inside it
+  vec2 q = vec2(p.x, max(p.y + uR, 0.0));
+  float ql = length(q);
+  float zo = sqrt(max(Ro * Ro - ql * ql, 0.0));
+  float zi = sqrt(max(uR * uR - ql * ql, 0.0));
+  vec3 n = normalize(vec3(q, max(zo, 0.5)));
+  vec3 L = normalize(Ll - vec3(p, zo));
+  vec3 Ls = specDir(L);
+
+  // through the rim of the glass only glass is seen; inside it, the contents
+  vec2 dirq = ql > 0.0 ? q / ql : vec2(0.0);
+  vec3 c = backdrop(fromLocal(p - dirq * 10.0));
+  float ci = fillCov(ql - uR);
+  if (ci > 0.0) c = mix(c, interior(p, q, zi, full, Ll), ci);
+
+  // front glass: absorption through the wall, Fresnel reflection, back-wall glint
+  float pathG = mix(2.0 * zo, 2.0 * (zo - zi), ci);
+  vec3 Tg = exp(-pathG * vec3(0.016, 0.009, 0.010));
+  float F = fresnel(n.z, 0.04);
+  vec3 glass = c * Tg * (1.0 - F) + env(reflect(-V, n), Ls) * F;
+  if (ci > 0.0) {
+    vec3 nb = normalize(vec3(-q, max(zi, 0.5)));
+    vec3 Lb = specDir(normalize(Ll - vec3(p, -zi)));
+    float rl = max(dot(reflect(-V, nb), Lb), 0.0);
+    glass += LIGHT * (9.0 * pow(rl, 300.0) + 0.2 * pow(rl, 20.0)) * fresnel(nb.z, 0.04) * Tg * ci;
+  }
+  // looking straight down into the opening: no front glass there
+  float open = fillCov(sdEllipse(p, rimC, vec2(uR, uR * TILT)));
+  c = mix(glass, c, open);
+
+  float topCut = clamp((p.y + uVH) / AA + 0.5, 0.0, 1.0);
+  c = mix(c, vec3(0.88, 0.93, 1.0), 0.20 * band(udTube(p, Ro), 1.0) * topCut);
+  c = mix(c, vec3(0.88, 0.93, 1.0), 0.08 * band(udTube(p, uR), 1.0) * topCut);
+
+  if (full) {
+    if (uNC > 0) c = cracks(c, p, Ll);
+    if (uNS > 0) c = seeps(c, p, Ll);
+    if (uKnock.z < 0.5) {   // knock: a quick ring of light from the tap point
+      float fa = 1.0 - uKnock.z / 0.5, dk = length(p - uKnock.xy);
+      c = mix(c, LIGHT, clamp(0.45 * fa * band(dk - (3.0 + uKnock.z * 70.0), 1.5) + 0.6 * fa * fa * fillCov(dk - 2.5), 0.0, 1.0));
+    }
+  }
+  if (full) {   // printed graduation marks on the front
+    float stp = (uVH - uR * 1.6) / 12.0;
+    float kf = floor((-uR * 1.2 - p.y) / stp + 0.5);
+    if (kf >= 1.0 && kf <= 11.0) {
+      float y = -uR * 1.2 - kf * stp;
+      float x0 = uR * (mod(kf, 2.0) == 1.0 ? 0.55 : 0.3);
+      c = mix(c, rgb(225.0, 238.0, 255.0), 0.22 * band(p.y - y, 1.0) * span(p.x, x0, uR * 0.85));
+    }
+  }
+
+  // rim: an elliptical lip, lit like a rounded glass ring. The far half sits
+  // behind the stopper, the near half in front of it.
+  float ring = fillCov(sdRim) * (1.0 - fillCov(sdEllipse(p, rimC, vec2(uR - 0.5, (uR - 0.5) * TILT))));
+  float near = p.y > -uVH ? 1.0 : 0.0;
+  vec3 rc = vec3(0.0);
+  if (ring > 0.0) {
+    float u = clamp(p.x / rimR.x, -1.0, 1.0);
+    float rz = (near * 2.0 - 1.0) * sqrt(1.0 - u * u);
+    vec3 nr = normalize(vec3(u, -0.8, rz));
+    vec3 Lr = normalize(Ll - vec3(p, rz * rimR.x));
+    float rl = max(dot(reflect(-V, nr), Lr), 0.0);
+    rc = rgb(205.0, 220.0, 240.0) * (0.22 + 0.4 * max(dot(nr, Lr), 0.0)) + LIGHT * 1.3 * pow(rl, 50.0);
+  }
+  float rimEdge = 0.35 * band(sdRim, 1.0);
+  if (near < 0.5) { c = mix(c, rc, ring * 0.5); c = mix(c, vec3(0.9, 0.95, 1.0), rimEdge); }
+
+  // stopper
+  float side = fillCov(sdSide), cap = fillCov(sdCap);
+  if (side + cap > 0.0) {
+    float u = clamp(p.x / rY, -1.0, 1.0);
+    vec3 ns = normalize(vec3(u, (rt - uR) / stopOut(), sqrt(1.0 - u * u)));   // tapered: faces slightly down
+    vec3 cs = corkLit(corkTex(vec2(asin(u) * rY, p.y)), ns, normalize(Ll - vec3(p, ns.z * rY)));
+    cs *= 0.6 + 0.4 * clamp((-uVH + eR - p.y) / (stopOut() * 0.6), 0.0, 1.0);  // darker where it meets the glass
+    c = mix(c, cs, side);
+    vec3 ct = corkLit(corkTex(vec2(p.x, (p.y - yTop) / TILT) + 40.0), normalize(vec3(0.0, -1.0, 0.15)),
+                      normalize(Ll - vec3(p.x, yTop, 0.0)));
+    ct *= 1.0 - 0.3 * clamp(1.0 + sdCap / 2.5, 0.0, 1.0);                     // rounded top edge
+    c = mix(c, ct, cap);
+  }
+
+  if (near > 0.5) { c = mix(c, rc, ring * 0.7); c = mix(c, vec3(0.9, 0.95, 1.0), rimEdge); }
+  return vec4(c, cov);
+}
+
+void main() {
+  AA = 1.0 / uDPR;
+  vec2 p = vec2(gl_FragCoord.x, uPxH - gl_FragCoord.y) / uDPR;
+  col = backdrop(p);
+  float fl = p.y - uFloorY;
+  float below = clamp(fl / AA + 0.5, 0.0, 1.0);
+
+  // reflection on the floor (mirror the scene and the light)
+  if (fl > 0.0) {
+    vec2 lm = vec2(uLight.x, 2.0 * uFloorY - uLight.y);
+    vec4 r = shadeVial(toLocal(vec2(p.x, 2.0 * uFloorY - p.y)), false, vec3(toLocal(lm), LZ));
+    col = mix(col, r.rgb, r.a * 0.16 * (1.0 - clamp(fl / (uVH * 0.55), 0.0, 1.0)));
+  }
+
+  // contact shadow + caustic: the water column focuses light onto the floor,
+  // on the side away from the light
+  float lift = clamp(1.0 - (uFloorY - uVial.y) / 200.0, 0.0, 1.0);
+  float h = max(uFloorY - uLight.y, 40.0);
+  float sl = clamp((uVial.x - uLight.x) / h * uVH * 0.8, -uVH * 1.2, uVH * 1.2);
+  vec2 sq = vec2((p.x - uVial.x - sl * 0.45) / (uR * 1.5 + abs(sl) * 0.5), fl / (uR * 0.45));
+  col *= 1.0 - 0.7 * exp(-1.5 * dot(sq, sq)) * lift * below;
+  vec2 cq = vec2((p.x - uVial.x - sl * 0.7) / (uR * 0.9), fl / (uR * 0.2));
+  col += rgb(90.0, 170.0, 255.0) * 0.55 * exp(-2.0 * dot(cq, cq)) * lift * below;
+  vec2 gq = vec2((p.x - uVial.x) / (uR * 3.2), fl / (uR * 3.2 * 0.22));
+  col += rgb(80.0, 150.0, 255.0) * 0.10 * lift * max(0.0, 1.0 - length(gq)) * below;
+
+  // Puddles of leaked water. A thin layer of water is nearly clear; what gives
+  // it away is that it is a far better mirror than the floor. So inside the
+  // puddle we show a strong, sharp reflection of the wall and the vial, faintly
+  // tinted, with an irregular outline, a meniscus that only catches light on the
+  // side facing it, a darker damp rim just outside, and ripples where drips land.
+  const float SQ = 0.2;                    // floor seen at a grazing angle: depth squashed
+  if (fl > -1.0) {
+    for (int i = 0; i < 8; i++) {
+      if (i >= uNP) break;
+      vec4 pd = texelFetch(uData, ivec2(400 + 2 * i, 0), 0);       // x, radius, seed, ripple age
+      float dripX = texelFetch(uData, ivec2(401 + 2 * i, 0), 0).x;
+      vec2 f = vec2(p.x - pd.x, fl / SQ - pd.y * 0.3);              // floor-plane coords
+      float len = length(f), ang = atan(f.y, f.x);
+      float rr = pd.y * (1.0 + 0.16 * sin(3.0 * ang + pd.z) + 0.09 * sin(5.0 * ang + pd.z * 2.3)
+                             + 0.03 * sin(7.0 * ang + pd.z * 4.1));
+      vec2 dir = len > 0.0 ? f / len : vec2(0.0, 1.0);
+      float sdS = (len - rr) * length(vec2(dir.x, dir.y * SQ));    // ~ screen px
+      col *= 1.0 - 0.15 * clamp(1.0 - sdS / 5.0, 0.0, 1.0) * step(0.0, sdS) * below;   // damp rim
+      float pc = fillCov(sdS) * below;
+      if (pc <= 0.0) continue;
+
+      float rip = 0.0;
+      if (pd.w < 0.9) {
+        float rd = length(vec2(p.x - dripX, fl / SQ));
+        rip = band(rd - pd.w * 45.0, 3.0) * (1.0 - pd.w / 0.9);
+      }
+      vec2 pm = vec2(p.x, 2.0 * uFloorY - p.y + rip * 2.0);          // mirror, wobbled by ripples
+      vec3 refl = backdrop(pm);
+      vec4 rv = shadeVial(toLocal(pm), false, vec3(toLocal(vec2(uLight.x, 2.0 * uFloorY - uLight.y)), LZ));
+      refl = mix(refl, rv.rgb, rv.a);
+      vec3 wc = mix(col, refl, 0.6) * vec3(0.93, 0.97, 1.04);
+      col = mix(col, wc, pc);
+
+      vec2 lf = normalize(vec2(uLight.x - pd.x, LZ));
+      float rim = exp(-pow((sdS + 1.2) / 1.1, 2.0)) * pow(max(dot(dir, lf), 0.0), 2.0) * 0.22;
+      col = mix(col, vec3(0.9, 0.95, 1.0), rim * below);
+      col += LIGHT * 0.2 * rip * pc;
+    }
+  }
+
+  vec4 v = shadeVial(toLocal(p), true, vec3(toLocal(uLight), LZ));
+  col = mix(col, v.rgb, v.a);
+
+  // the light itself: a small warm orb with a soft halo
+  vec2 dl = p - uLight;
+  float dd = dot(dl, dl);
+  col += LIGHT * (0.9 * exp(-dd / (2.0 * 4.0 * 4.0)) + 0.16 * exp(-dd / (2.0 * 18.0 * 18.0)));
+
+  outColor = vec4(col, 1.0);
+}
+</script>
+
+<script>
+(() => {
+  const cvs = document.getElementById('c');
+  const hint = document.getElementById('hint');
+  const gl = cvs.getContext('webgl2', { antialias: false, alpha: false });
+  if (!gl) { hint.textContent = 'WebGL2 is not available in this browser'; return; }
+
+  // ---------- layout ----------
+  let W, H, DPR, floorY, VH, R, G, levelY;
+  let fill = 0.58;                      // water height as a fraction of the tube (falls when it leaks)
+  const N = 40;                         // surface columns
+  const ys = new Float32Array(N);       // surface offset (y-down, px)
+  const vs = new Float32Array(N);       // surface velocity
+  const Ld = new Float32Array(N), Rd = new Float32Array(N);
+  const xs = new Float32Array(N);       // column x (local)
+
+  // vial: (x, y) = bottom-centre in world space
+  const vial = { x: 0, y: 0, vx: 0, vy: 0, pvx: 0, pvy: 0, rot: 0, rotV: 0, held: false };
+  let bubbles = [], drops = [];
+  let frame = 0, first = true;
+  // the light: follows the mouse; touch/click outside the vial moves it there
+  const light = { x: 0, y: 0, tx: 0, ty: 0, home: true };
+  function lightHome() { light.tx = W * 0.24; light.ty = H * 0.16; }
+
+  function resize() {
+    DPR = Math.min(window.devicePixelRatio || 1, 2);
+    W = innerWidth; H = innerHeight;
+    cvs.width = W * DPR; cvs.height = H * DPR;
+    cvs.style.width = W + 'px'; cvs.style.height = H + 'px';
+    gl.viewport(0, 0, cvs.width, cvs.height);
+    floorY = H * 0.8;
+    VH = Math.min(400, H * 0.56);
+    R = Math.max(26, VH * 0.11);        // inner radius
+    G = Math.max(2.5, R * 0.09);        // glass thickness
+    levelY = -VH * fill;                // resting water line
+    for (let i = 0; i < N; i++) xs[i] = -R + (i / (N - 1)) * 2 * R;
+    if (light.home) lightHome();
+    if (first) { vial.x = W / 2; vial.y = floorY; light.x = light.tx; light.y = light.ty; first = false; }
+    vial.x = Math.min(Math.max(vial.x, R + 16), W - R - 16);
+    if (!vial.held) vial.y = floorY;
+  }
+  addEventListener('resize', resize);
+  resize();
+
+  // ---------- helpers ----------
+  const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+  function surfaceAt(x) {
+    const f = clamp((x + R) / (2 * R), 0, 1) * (N - 1);
+    const i = Math.floor(f), t = f - i;
+    const a = ys[i], b = ys[Math.min(i + 1, N - 1)];
+    return levelY + a + (b - a) * t;
+  }
+  function impulse(x, amount, width = 3) {
+    const c = clamp((x + R) / (2 * R), 0, 1) * (N - 1);
+    for (let i = 0; i < N; i++) {
+      const d = (i - c) / width;
+      vs[i] += amount * Math.exp(-d * d);
+    }
+  }
+  function spawnBubble(x, y, r) {
+    bubbles.push({ x, y, r: r ?? 0.8 + Math.random() * 2.2, vy: -0.2 - Math.random() * 0.3,
+      ph: Math.random() * 6.28, wob: 0.2 + Math.random() * 0.4 });
+  }
+  // world -> vial-local (must match toLocal in the shader)
+  function toLocal(px, py) {
+    let x = px - vial.x, y = py - vial.y + VH / 2;
+    const c = Math.cos(-vial.rot), s = Math.sin(-vial.rot);
+    return { x: x * c - y * s, y: x * s + y * c - VH / 2 };
+  }
+  function hitVial(l) { return Math.abs(l.x) < R + G + 10 && l.y > -VH - R * 0.85 - 14 && l.y < 6; }
+
+  // ---------- input ----------
+  const ptr = { x: 0, y: 0, down: false, sx: 0, sy: 0, moved: false, gx: 0, gy: 0, t: 0 };
+  cvs.addEventListener('pointerdown', e => {
+    const l = toLocal(e.clientX, e.clientY);
+    if (!hitVial(l)) { light.home = false; light.tx = e.clientX; light.ty = e.clientY; return; }
+    cvs.setPointerCapture(e.pointerId);
+    Object.assign(ptr, { x: e.clientX, y: e.clientY, sx: e.clientX, sy: e.clientY,
+      down: true, moved: false, gx: e.clientX - vial.x, gy: e.clientY - vial.y, t: performance.now() });
+    vial.held = true;
+    hint.style.opacity = 0;
+  });
+  cvs.addEventListener('pointermove', e => {
+    ptr.x = e.clientX; ptr.y = e.clientY;
+    if (!ptr.down && e.pointerType === 'mouse') { light.home = false; light.tx = ptr.x; light.ty = ptr.y; }
+    if (ptr.down && Math.hypot(ptr.x - ptr.sx, ptr.y - ptr.sy) > 5) ptr.moved = true;
+    if (!ptr.down) cvs.style.cursor = hitVial(toLocal(ptr.x, ptr.y)) ? 'grab' : 'default';
+    else cvs.style.cursor = 'grabbing';
+  });
+  const release = e => {
+    if (!ptr.down) return;
+    ptr.down = false; vial.held = false;
+    cvs.style.cursor = 'grab';
+    if (!ptr.moved && performance.now() - ptr.t < 400) tap(toLocal(e.clientX, e.clientY));
+  };
+  cvs.addEventListener('pointerup', release);
+  cvs.addEventListener('pointerleave', e => { if (e.pointerType === 'mouse' && !ptr.down) { light.home = true; lightHome(); } });
+  cvs.addEventListener('pointercancel', release);
+
+  // ---------- cracks ----------
+  // Two taps close together on the glass crack it there. The crack pattern is
+  // generated up front in vial-local coords, then revealed outward over time.
+  const cracks = [];             // { t0, segs: [{ x1, y1, x2, y2, d0, len, w, seed }] }
+  let knocks = [];               // recent taps on the glass
+  let lastKnock = { x: 0, y: 0, t: -1e9 };
+  const MAX_SEG = 512;
+
+  function onGlass(x, y) {       // local point on the glass body (not the stopper)
+    if (y < -VH + 2) return false;
+    return Math.hypot(x, Math.max(y + R, 0)) < R + G - 0.5;
+  }
+  function makeCrack(ox, oy, scale = 1) {   // scale: how far the radial cracks run
+    const Ro = R + G, segs = [];
+    // grow along the curved surface: s = distance around the tube, mapped back to screen x
+    const S = x => Ro * Math.asin(clamp(x / Ro, -1, 1));
+    const X = s => Ro * Math.sin(clamp(s / Ro, -Math.PI / 2, Math.PI / 2));
+    const s0 = S(ox);
+    // visibility along a crack: smooth, so parts of it fade out like real hairlines
+    const visFn = () => {
+      const p1 = Math.random() * 6.28, p2 = Math.random() * 6.28;
+      return d => clamp(0.3 + 0.7 * (0.5 + 0.5 * Math.sin(d * 0.07 + p1) * Math.sin(d * 0.023 + p2)), 0, 1);
+    };
+    function grow(s, y, a, d, maxLen, w, depth, rec, last) {
+      let len = 0, turn = (Math.random() - 0.5) * 0.02;
+      const vis = visFn();
+      while (len < maxLen) {
+        const st = 5 + Math.random() * 5;
+        turn = clamp(turn + (Math.random() - 0.5) * 0.008, -0.025, 0.025);   // slow, smooth curvature
+        a += turn * st;
+        if (Math.random() < 0.07) a += (Math.random() - 0.5) * 0.5;          // occasional sharp kink
+        const ns = s + Math.cos(a) * st, ny = y + Math.sin(a) * st;
+        if (Math.abs(ns) > Ro * 1.5 || !onGlass(X(ns), ny)) break;
+        const idx = segs.length;
+        segs.push({ x1: X(s), y1: y, x2: X(ns), y2: ny, d0: d, len: st, w, seed: vis(d), prev: last });
+        if (last >= 0) segs[last].next = idx;
+        last = idx;
+        s = ns; y = ny; d += st; len += st; w = Math.max(0.45, w * 0.99);
+        if (rec) rec.push({ s, y, d });
+        if (depth < 2 && len > 15 && Math.random() < 0.05) {                  // bifurcate into two similar cracks
+          const spread = 0.2 + Math.random() * 0.3;
+          grow(s, y, a + spread, d, (maxLen - len) * (0.5 + Math.random() * 0.4), w * 0.85, depth + 1, null, last);
+          a -= spread * 0.7;
+        }
+      }
+    }
+    // crushed spot: a few tiny chips at the impact
+    segs.push({ x1: ox, y1: oy, x2: ox, y2: oy, d0: 0, len: 0.01, w: 1.4, seed: 0.9 });
+    for (let k = 0; k < 9; k++) {
+      const a = Math.random() * Math.PI * 2, l = 1.5 + Math.random() * 3.5;
+      const ny = oy + Math.sin(a) * l, nx = X(s0 + Math.cos(a) * l);
+      if (onGlass(nx, ny)) segs.push({ x1: ox, y1: oy, x2: nx, y2: ny, d0: 0, len: l, w: 0.5, seed: 0.5 + Math.random() * 0.5 });
+    }
+    // radial cracks
+    const n = 4 + Math.floor(Math.random() * 3), base = Math.random() * Math.PI * 2, rads = [];
+    for (let k = 0; k < n; k++) {
+      const rec = [];
+      grow(s0, oy, base + k * Math.PI * 2 / n + (Math.random() - 0.5) * 0.7, 0, (50 + Math.random() * 120) * scale, 0.85, 0, rec, -1);
+      rads.push(rec);
+    }
+    // concentric fractures: near-straight chords between neighbouring radials
+    for (const r of [8 + Math.random() * 6, 18 + Math.random() * 12]) {
+      for (let k = 0; k < n; k++) {
+        if (Math.random() < 0.45) continue;
+        const A = rads[k].find(p => p.d >= r), B = rads[(k + 1) % n].find(p => p.d >= r);
+        if (!A || !B) continue;
+        let ps = A.s, py = A.y, d = r + 2, last = -1;
+        const vis = visFn();
+        for (let j = 1; j <= 3; j++) {
+          let qs = A.s + (B.s - A.s) * j / 3, qy = A.y + (B.y - A.y) * j / 3;
+          if (j < 3) { qs += (Math.random() - 0.5) * 1.2; qy += (Math.random() - 0.5) * 1.2; }
+          if (!onGlass(X(qs), qy)) break;
+          const st = Math.hypot(qs - ps, qy - py);
+          const idx = segs.length;
+          segs.push({ x1: X(ps), y1: py, x2: X(qs), y2: qy, d0: d, len: st, w: 0.55, seed: vis(d) * 0.8, prev: last });
+          if (last >= 0) segs[last].next = idx;
+          last = idx;
+          ps = qs; py = qy; d += st;
+        }
+      }
+    }
+    // direction at each end of a segment = average with its neighbour, so lighting
+    // changes smoothly along a crack instead of jumping at every joint
+    const dir = sg => { const dx = sg.x2 - sg.x1, dy = sg.y2 - sg.y1, l = Math.hypot(dx, dy); return l > 1e-6 ? [dx / l, dy / l] : [1, 0]; };
+    const avg = (u, v) => Math.atan2(u[1] + v[1], u[0] + v[0]);
+    for (const sg of segs) {
+      const dv = dir(sg);
+      sg.ta = sg.prev >= 0 ? avg(dir(segs[sg.prev]), dv) : Math.atan2(dv[1], dv[0]);
+      sg.tb = sg.next >= 0 ? avg(dv, dir(segs[sg.next])) : Math.atan2(dv[1], dv[0]);
+    }
+    cracks.push({ t0: performance.now(), segs, ox, oy });
+  }
+  // how far (px along the crack) a crack has spread after t seconds: a fast burst, then a slow creep
+  const crackReach = t => 55 * (1 - Math.exp(-t / 0.12)) + 45 * Math.sqrt(t);
+
+  function knock(l) {
+    if (!onGlass(l.x, l.y)) return;
+    const now = performance.now();
+    lastKnock = { x: l.x, y: l.y, t: now };
+    knocks = knocks.filter(k => now - k.t < 2500);
+    const hit = knocks.find(k => Math.hypot(k.x - l.x, k.y - l.y) < 24);
+    if (hit) { makeCrack((hit.x + l.x) / 2, (hit.y + l.y) / 2); knocks = knocks.filter(k => k !== hit); }
+    else knocks.push({ x: l.x, y: l.y, t: now });
+  }
+  addEventListener('keydown', e => {                       // R: new glass, refilled
+    if (e.key !== 'r' && e.key !== 'R') return;
+    cracks.length = 0; seepDrops.length = 0; puddles.length = 0;
+    fill = 0.58; levelY = -VH * fill;
+  });
+
+  // ---------- leaking ----------
+  // Water escapes through each crack's core while the core is below the water
+  // line. Flow follows Torricelli: speed ~ sqrt(depth of water above the hole),
+  // so it starts faster and slows to a stop as the level reaches the core.
+  const seepDrops = [];          // drops on the outside of the glass (local coords)
+  const puddles = [];            // on the floor (world x, volume)
+  const LEAK = 0.45;             // px of level per second per sqrt(px of head)
+  function leakStep(dt) {
+    const Ro = R + G, now = performance.now();
+    let rate = 0;
+    for (const ck of cracks) {
+      const head = ck.oy - levelY;                 // how far below the surface the core is
+      if (head <= 0.5 || now - ck.t0 < 400) continue;
+      const r = LEAK * Math.sqrt(head);
+      rate += r;
+      ck.acc = (ck.acc || 0) + dt * (0.4 + r * 0.35);   // drop spawn rate follows the flow
+      if (ck.acc >= 1 && seepDrops.length < 64) {
+        ck.acc -= 1;
+        const x = ck.ox + (Math.random() - 0.5) * 3, y = ck.oy + (Math.random() - 0.5) * 3;
+        seepDrops.push({ sx: x, sy: y, x, y, r: 0, rmax: 1.5 + Math.random() * 1.4,
+          hold: 0.5 + Math.random() * 0.9, age: 0, vy: 0, fade: 1, gone: false });
+      }
+    }
+    if (rate > 0) {
+      const minLevel = Math.max(...cracks.filter(ck => ck.oy > levelY).map(ck => ck.oy), -Infinity);
+      levelY = Math.min(levelY + rate * dt, Math.max(minLevel, levelY));
+      fill = -levelY / VH;
+    }
+    // drops: swell at the crack, then run down the glass, hugging the round bottom
+    for (let i = seepDrops.length - 1; i >= 0; i--) {
+      const d = seepDrops[i];
+      d.age += dt;
+      if (d.gone) { d.fade -= dt / 1.5; if (d.fade <= 0) seepDrops.splice(i, 1); continue; }
+      if (d.age < d.hold) { d.r = Math.min(d.rmax, d.r + dt * 4); continue; }
+      d.vy = Math.min(d.vy + 0.015, 0.9);
+      d.y += d.vy;
+      d.x += (Math.random() - 0.5) * 0.12;
+      const qy = Math.max(d.y + R, 0), lim = Ro - 0.5;
+      if (qy >= lim) {                               // reached the lowest point: drip off
+        d.gone = true; d.r = 0;
+        if (!vial.held && vial.y >= floorY - 1) {
+          let pd = puddles.find(p => Math.abs(p.x - vial.x) < 6 + Math.sqrt(p.v) * 4);
+          if (!pd) { if (puddles.length >= 8) puddles.shift(); pd = { x: vial.x, v: 0, seed: Math.random() * 6.28, dripT: -1e9 }; puddles.push(pd); }
+          pd.v += d.rmax * d.rmax;
+          pd.dripX = vial.x + Math.sin(vial.rot) * (R + G); pd.dripT = performance.now();
+        }
+        continue;
+      }
+      const maxX = Math.sqrt(lim * lim - qy * qy);
+      d.x = clamp(d.x, -maxX, maxX);
+    }
+  }
+
+  function tap(l) {
+    knock(l);
+    const x = clamp(l.x, -R + 3, R - 3);
+    if (l.y > surfaceAt(x)) {
+      // tap in the water: stir + bubbles
+      impulse(x, 5);
+      for (let i = 0; i < 10; i++) spawnBubble(x + (Math.random() - 0.5) * 8, Math.min(l.y, -R * 0.3) + (Math.random() - 0.5) * 8);
+    } else {
+      // tap above the water: let a droplet fall
+      drops.push({ x, y: Math.max(l.y, -VH + R * 0.7 + 6), vy: 0 });
+    }
+  }
+
+  // ---------- simulation (unchanged from the Canvas 2D version) ----------
+  function step() {
+    frame++;
+    light.x += (light.tx - light.x) * 0.12;
+    light.y += (light.ty - light.y) * 0.12;
+    // vial motion
+    if (vial.held) {
+      const tx = clamp(ptr.x - ptr.gx, R + 16, W - R - 16);
+      const ty = clamp(ptr.y - ptr.gy, VH + R * 0.85 + 30, floorY);
+      const nx = vial.x + (tx - vial.x) * 0.3, ny = vial.y + (ty - vial.y) * 0.3;
+      vial.vx = nx - vial.x; vial.vy = ny - vial.y;
+      vial.x = nx; vial.y = ny;
+    } else {
+      vial.vy += 0.9;
+      vial.x += vial.vx; vial.y += vial.vy;
+      if (vial.x < R + 16 || vial.x > W - R - 16) { vial.x = clamp(vial.x, R + 16, W - R - 16); vial.vx *= -0.4; }
+      if (vial.y >= floorY) {
+        const impact = vial.vy;
+        vial.y = floorY;
+        if (impact > 2.5) {
+          // a hard landing cracks the glass where it hits the floor (the lowest
+          // point of the rounded bottom); harder hits crack further
+          if (impact > 14) {
+            const rr = R + G - 1.5, cx = Math.sin(vial.rot) * rr, cy = -R + Math.cos(vial.rot) * rr;
+            makeCrack(cx, cy, 0.8 + 0.6 * clamp((impact - 14) / 12, 0, 1));
+            lastKnock = { x: cx, y: cy, t: performance.now() };
+          }
+          for (let i = 0; i < N; i++) vs[i] += (Math.random() - 0.5) * impact * 0.7;
+          vial.rotV += (Math.random() - 0.5) * impact * 0.006;
+          for (let i = 0; i < Math.min(impact * 1.5, 30); i++)
+            spawnBubble((Math.random() - 0.5) * R * 1.4, -R * (0.3 + Math.random() * 0.8));
+          vial.vy = -impact * 0.22;
+        } else vial.vy = 0;
+        vial.vx *= 0.82;
+      }
+    }
+    const ax = vial.vx - vial.pvx;
+    vial.pvx = vial.vx; vial.pvy = vial.vy;
+
+    // pendulum-ish tilt while carried, wobble back to upright
+    const onFloor = !vial.held && vial.y >= floorY - 0.5;
+    const target = vial.held ? clamp(vial.vx * 0.03, -0.45, 0.45) : 0;
+    vial.rotV += (target - vial.rot) * (onFloor ? 0.12 : 0.06);
+    vial.rotV *= 0.84;
+    vial.rot += vial.rotV;
+
+    // water: each column springs toward the tilted "level" line, neighbours spread waves
+    const slope = clamp(-Math.tan(vial.rot) + ax * 0.09, -1.4, 1.4);
+    const K = 0.018, DAMP = 0.986, SP = 0.13;
+    for (let i = 0; i < N; i++) {
+      vs[i] += (xs[i] * slope - ys[i]) * K;
+      vs[i] *= DAMP;
+      ys[i] += vs[i];
+    }
+    for (let p = 0; p < 4; p++) {
+      for (let i = 0; i < N; i++) {
+        if (i > 0)     { Ld[i] = SP * (ys[i] - ys[i - 1]); vs[i - 1] += Ld[i]; }
+        if (i < N - 1) { Rd[i] = SP * (ys[i] - ys[i + 1]); vs[i + 1] += Rd[i]; }
+      }
+      for (let i = 0; i < N; i++) {
+        if (i > 0)     ys[i - 1] += Ld[i];
+        if (i < N - 1) ys[i + 1] += Rd[i];
+      }
+    }
+    // conserve volume and keep the surface inside the glass
+    let mean = 0;
+    for (let i = 0; i < N; i++) mean += ys[i];
+    mean /= N;
+    const lim = VH * 0.36;
+    const up = Math.min(lim, levelY + VH - R * 0.7 - R * 0.16 - 3);   // stop below the stopper
+    for (let i = 0; i < N; i++) ys[i] = clamp(ys[i] - mean, -up, lim);
+
+    leakStep(1 / 60);
+
+    // ambient life
+    if (Math.random() < 0.3) vs[(Math.random() * N) | 0] += (Math.random() - 0.5) * 0.05;
+    if (frame % 70 === 0 && Math.random() < 0.8 && levelY < -R * 0.6)
+      spawnBubble((Math.random() - 0.5) * R * 1.2, -R * 0.35, 0.6 + Math.random() * 1.2);
+
+    // bubbles
+    for (let i = bubbles.length - 1; i >= 0; i--) {
+      const b = bubbles[i];
+      b.vy = Math.max(b.vy - 0.025, -1.6 - b.r * 0.25);
+      b.y += b.vy;
+      b.ph += 0.12;
+      b.x = clamp(b.x + Math.sin(b.ph) * b.wob - ax * 0.4, -R + b.r + 1, R - b.r - 1);
+      if (b.y - b.r < surfaceAt(b.x)) { impulse(b.x, -0.25 * b.r, 1.2); bubbles.splice(i, 1); }
+    }
+    if (bubbles.length > 160) bubbles.splice(0, bubbles.length - 160);
+
+    // droplets
+    for (let i = drops.length - 1; i >= 0; i--) {
+      const d = drops[i];
+      d.vy += 0.35; d.y += d.vy;
+      if (d.y > surfaceAt(d.x)) {
+        impulse(d.x, d.vy * 0.9, 1.6);
+        for (let k = 0; k < 4; k++) spawnBubble(d.x + (Math.random() - 0.5) * 5, d.y + 6 + Math.random() * 8, 0.6 + Math.random());
+        drops.splice(i, 1);
+      }
+    }
+  }
+
+  // ---------- WebGL renderer ----------
+  // State goes to the GPU as one 256x1 float texture:
+  //   texels 0..39 surface offsets, 40..199 bubbles (x, y, r), 200..231 droplets (x, y, ry)
+  const TEX_W = 512, TEX_H = 3, B0 = 40, MAX_B = 160, D0 = 200, MAX_D = 32;
+  const data = new Float32Array(TEX_W * TEX_H * 4);
+  let prog, tex, U = {};
+
+  function compile(type, src) {
+    const s = gl.createShader(type);
+    gl.shaderSource(s, src);
+    gl.compileShader(s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
+    return s;
+  }
+  function initGL() {
+    prog = gl.createProgram();
+    gl.attachShader(prog, compile(gl.VERTEX_SHADER, document.getElementById('vs').textContent));
+    gl.attachShader(prog, compile(gl.FRAGMENT_SHADER, document.getElementById('fs').textContent));
+    gl.linkProgram(prog);
+    if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(prog));
+    gl.useProgram(prog);
+    for (const n of ['uRes', 'uPxH', 'uDPR', 'uVial', 'uRot', 'uVH', 'uR', 'uG', 'uLevel', 'uFloorY', 'uLight', 'uNB', 'uND', 'uNC', 'uKnock', 'uNS', 'uNP', 'uData'])
+      U[n] = gl.getUniformLocation(prog, n);
+
+    tex = gl.createTexture();
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, TEX_W, TEX_H, 0, gl.RGBA, gl.FLOAT, null);
+    gl.uniform1i(U.uData, 0);
+    gl.viewport(0, 0, cvs.width, cvs.height);
+  }
+  cvs.addEventListener('webglcontextlost', e => e.preventDefault());
+  cvs.addEventListener('webglcontextrestored', initGL);
+  initGL();
+
+  function draw() {
+    if (gl.isContextLost()) return;
+    data.fill(0);
+    for (let i = 0; i < N; i++) data[i * 4] = ys[i];
+    const nb = Math.min(bubbles.length, MAX_B);
+    for (let i = 0; i < nb; i++) {
+      const b = bubbles[i], o = (B0 + i) * 4;
+      data[o] = b.x; data[o + 1] = b.y; data[o + 2] = b.r;
+    }
+    const nd = Math.min(drops.length, MAX_D);
+    for (let i = 0; i < nd; i++) {
+      const d = drops[i], o = (D0 + i) * 4;
+      data[o] = d.x; data[o + 1] = d.y; data[o + 2] = 2.2 + Math.min(d.vy * 0.3, 3);
+    }
+    const ns = Math.min(seepDrops.length, 64);
+    for (let i = 0; i < ns; i++) {
+      const d = seepDrops[i], o = (240 + 2 * i) * 4;
+      data[o] = d.x; data[o + 1] = d.y; data[o + 2] = d.r; data[o + 3] = d.fade;
+      data[o + 4] = d.sx; data[o + 5] = d.sy;
+    }
+    const np = Math.min(puddles.length, 8), tnow = performance.now();
+    for (let i = 0; i < np; i++) {
+      const pd = puddles[i], o = (400 + 2 * i) * 4;
+      data[o] = pd.x; data[o + 1] = Math.min(120, 6 + Math.sqrt(pd.v) * 4);
+      data[o + 2] = pd.seed; data[o + 3] = (tnow - pd.dripT) / 1000;
+      data[o + 4] = pd.dripX;
+    }
+    gl.uniform1i(U.uNS, ns);
+    gl.uniform1i(U.uNP, np);
+    const now = performance.now();
+    let nc = 0;
+    for (const ck of cracks) {
+      const reach = crackReach((now - ck.t0) / 1000);
+      for (const sg of ck.segs) {
+        if (nc >= MAX_SEG) break;
+        if (sg.d0 > reach) continue;
+        const f = Math.min(1, (reach - sg.d0) / sg.len), o = (TEX_W + nc) * 4, o2 = (TEX_W * 2 + nc) * 4;
+        data[o] = sg.x1; data[o + 1] = sg.y1;
+        data[o + 2] = sg.x1 + (sg.x2 - sg.x1) * f; data[o + 3] = sg.y1 + (sg.y2 - sg.y1) * f;
+        data[o2] = sg.w; data[o2 + 1] = sg.seed; data[o2 + 2] = sg.ta; data[o2 + 3] = sg.tb;
+        nc++;
+      }
+    }
+    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, TEX_W, TEX_H, gl.RGBA, gl.FLOAT, data);
+    gl.uniform1i(U.uNC, nc);
+    gl.uniform4f(U.uKnock, lastKnock.x, lastKnock.y, (now - lastKnock.t) / 1000, 0);
+
+    gl.uniform2f(U.uRes, W, H);
+    gl.uniform1f(U.uPxH, cvs.height);
+    gl.uniform1f(U.uDPR, DPR);
+    gl.uniform2f(U.uVial, vial.x, vial.y);
+    gl.uniform1f(U.uRot, vial.rot);
+    gl.uniform1f(U.uVH, VH);
+    gl.uniform1f(U.uR, R);
+    gl.uniform1f(U.uG, G);
+    gl.uniform1f(U.uLevel, levelY);
+    gl.uniform1f(U.uFloorY, floorY);
+    gl.uniform2f(U.uLight, light.x, light.y);
+    gl.uniform1i(U.uNB, nb);
+    gl.uniform1i(U.uND, nd);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+  }
+
+  // ---------- loop ----------
+  let last = performance.now(), acc = 0;
+  function loop(now) {
+    acc = Math.min(acc + (now - last), 70);
+    last = now;
+    while (acc >= 1000 / 60) { step(); acc -= 1000 / 60; }
+    draw();
+    requestAnimationFrame(loop);
+  }
+  requestAnimationFrame(loop);
+})();
+</script>
+</body>
+</html>

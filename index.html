@@ -1,0 +1,381 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Water vial</title>
+<style>
+  :root { --bg: #090a0e; --hint: rgba(220, 230, 255, 0.38); }
+  html, body { margin: 0; height: 100%; background: var(--bg); overflow: hidden; }
+  canvas { display: block; touch-action: none; }
+  #hint {
+    position: fixed; left: 0; right: 0; bottom: 28px; text-align: center;
+    font: 13px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace;
+    letter-spacing: 0.08em; color: var(--hint); pointer-events: none;
+    transition: opacity 1.2s ease;
+  }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="hint">drag the vial · tap inside it</div>
+<script>
+(() => {
+  const cvs = document.getElementById('c');
+  const ctx = cvs.getContext('2d');
+  const hint = document.getElementById('hint');
+  const BG = '#090a0e';
+
+  // ---------- layout ----------
+  let W, H, DPR, floorY, VH, R, G, levelY;
+  const N = 40;                         // surface columns
+  const ys = new Float32Array(N);       // surface offset (y-down, px)
+  const vs = new Float32Array(N);       // surface velocity
+  const Ld = new Float32Array(N), Rd = new Float32Array(N);
+  const xs = new Float32Array(N);       // column x (local)
+
+  // vial: (x, y) = bottom-centre in world space
+  const vial = { x: 0, y: 0, vx: 0, vy: 0, pvx: 0, pvy: 0, rot: 0, rotV: 0, held: false };
+  let bubbles = [], drops = [];
+  let frame = 0, first = true;
+
+  function resize() {
+    DPR = Math.min(window.devicePixelRatio || 1, 2);
+    W = innerWidth; H = innerHeight;
+    cvs.width = W * DPR; cvs.height = H * DPR;
+    cvs.style.width = W + 'px'; cvs.style.height = H + 'px';
+    ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+    floorY = H * 0.8;
+    VH = Math.min(400, H * 0.56);
+    R = Math.max(26, VH * 0.11);        // inner radius
+    G = Math.max(2.5, R * 0.09);        // glass thickness
+    levelY = -VH * 0.58;                // resting water line
+    for (let i = 0; i < N; i++) xs[i] = -R + (i / (N - 1)) * 2 * R;
+    if (first) { vial.x = W / 2; vial.y = floorY; first = false; }
+    vial.x = Math.min(Math.max(vial.x, R + 16), W - R - 16);
+    if (!vial.held) vial.y = floorY;
+  }
+  addEventListener('resize', resize);
+  resize();
+
+  // ---------- helpers ----------
+  const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+  function surfaceAt(x) {
+    const f = clamp((x + R) / (2 * R), 0, 1) * (N - 1);
+    const i = Math.floor(f), t = f - i;
+    const a = ys[i], b = ys[Math.min(i + 1, N - 1)];
+    return levelY + a + (b - a) * t;
+  }
+  function meniscus(x) {
+    const d = R - Math.abs(x);
+    return -3.2 * Math.exp(-d / (R * 0.12));
+  }
+  function impulse(x, amount, width = 3) {
+    const c = clamp((x + R) / (2 * R), 0, 1) * (N - 1);
+    for (let i = 0; i < N; i++) {
+      const d = (i - c) / width;
+      vs[i] += amount * Math.exp(-d * d);
+    }
+  }
+  function spawnBubble(x, y, r) {
+    bubbles.push({ x, y, r: r ?? 0.8 + Math.random() * 2.2, vy: -0.2 - Math.random() * 0.3,
+      ph: Math.random() * 6.28, wob: 0.2 + Math.random() * 0.4 });
+  }
+  // world -> vial-local (inverse of draw transform)
+  function toLocal(px, py) {
+    let x = px - vial.x, y = py - vial.y + VH / 2;
+    const c = Math.cos(-vial.rot), s = Math.sin(-vial.rot);
+    return { x: x * c - y * s, y: x * s + y * c - VH / 2 };
+  }
+  function hitVial(l) { return Math.abs(l.x) < R + G + 10 && l.y > -VH - 14 && l.y < 6; }
+
+  // ---------- input ----------
+  const ptr = { x: 0, y: 0, down: false, sx: 0, sy: 0, moved: false, gx: 0, gy: 0, t: 0 };
+  cvs.addEventListener('pointerdown', e => {
+    const l = toLocal(e.clientX, e.clientY);
+    if (!hitVial(l)) return;
+    cvs.setPointerCapture(e.pointerId);
+    Object.assign(ptr, { x: e.clientX, y: e.clientY, sx: e.clientX, sy: e.clientY,
+      down: true, moved: false, gx: e.clientX - vial.x, gy: e.clientY - vial.y, t: performance.now() });
+    vial.held = true;
+    hint.style.opacity = 0;
+  });
+  cvs.addEventListener('pointermove', e => {
+    ptr.x = e.clientX; ptr.y = e.clientY;
+    if (ptr.down && Math.hypot(ptr.x - ptr.sx, ptr.y - ptr.sy) > 5) ptr.moved = true;
+    if (!ptr.down) cvs.style.cursor = hitVial(toLocal(ptr.x, ptr.y)) ? 'grab' : 'default';
+    else cvs.style.cursor = 'grabbing';
+  });
+  const release = e => {
+    if (!ptr.down) return;
+    ptr.down = false; vial.held = false;
+    cvs.style.cursor = 'grab';
+    if (!ptr.moved && performance.now() - ptr.t < 400) tap(toLocal(e.clientX, e.clientY));
+  };
+  cvs.addEventListener('pointerup', release);
+  cvs.addEventListener('pointercancel', release);
+
+  function tap(l) {
+    const x = clamp(l.x, -R + 3, R - 3);
+    if (l.y > surfaceAt(x)) {
+      // tap in the water: stir + bubbles
+      impulse(x, 5);
+      for (let i = 0; i < 10; i++) spawnBubble(x + (Math.random() - 0.5) * 8, Math.min(l.y, -R * 0.3) + (Math.random() - 0.5) * 8);
+    } else {
+      // tap above the water: let a droplet fall
+      drops.push({ x, y: Math.max(l.y, -VH + 8), vy: 0 });
+    }
+  }
+
+  // ---------- simulation ----------
+  function step() {
+    frame++;
+    // vial motion
+    if (vial.held) {
+      const tx = clamp(ptr.x - ptr.gx, R + 16, W - R - 16);
+      const ty = clamp(ptr.y - ptr.gy, VH + 30, floorY);
+      const nx = vial.x + (tx - vial.x) * 0.3, ny = vial.y + (ty - vial.y) * 0.3;
+      vial.vx = nx - vial.x; vial.vy = ny - vial.y;
+      vial.x = nx; vial.y = ny;
+    } else {
+      vial.vy += 0.9;
+      vial.x += vial.vx; vial.y += vial.vy;
+      if (vial.x < R + 16 || vial.x > W - R - 16) { vial.x = clamp(vial.x, R + 16, W - R - 16); vial.vx *= -0.4; }
+      if (vial.y >= floorY) {
+        const impact = vial.vy;
+        vial.y = floorY;
+        if (impact > 2.5) {
+          for (let i = 0; i < N; i++) vs[i] += (Math.random() - 0.5) * impact * 0.7;
+          vial.rotV += (Math.random() - 0.5) * impact * 0.006;
+          for (let i = 0; i < Math.min(impact * 1.5, 30); i++)
+            spawnBubble((Math.random() - 0.5) * R * 1.4, -R * (0.3 + Math.random() * 0.8));
+          vial.vy = -impact * 0.22;
+        } else vial.vy = 0;
+        vial.vx *= 0.82;
+      }
+    }
+    const ax = vial.vx - vial.pvx;
+    vial.pvx = vial.vx; vial.pvy = vial.vy;
+
+    // pendulum-ish tilt while carried, wobble back to upright
+    const onFloor = !vial.held && vial.y >= floorY - 0.5;
+    const target = vial.held ? clamp(vial.vx * 0.03, -0.45, 0.45) : 0;
+    vial.rotV += (target - vial.rot) * (onFloor ? 0.12 : 0.06);
+    vial.rotV *= 0.84;
+    vial.rot += vial.rotV;
+
+    // water: each column springs toward the tilted "level" line, neighbours spread waves
+    const slope = clamp(-Math.tan(vial.rot) + ax * 0.09, -1.4, 1.4);
+    const K = 0.018, DAMP = 0.986, SP = 0.13;
+    for (let i = 0; i < N; i++) {
+      vs[i] += (xs[i] * slope - ys[i]) * K;
+      vs[i] *= DAMP;
+      ys[i] += vs[i];
+    }
+    for (let p = 0; p < 4; p++) {
+      for (let i = 0; i < N; i++) {
+        if (i > 0)     { Ld[i] = SP * (ys[i] - ys[i - 1]); vs[i - 1] += Ld[i]; }
+        if (i < N - 1) { Rd[i] = SP * (ys[i] - ys[i + 1]); vs[i + 1] += Rd[i]; }
+      }
+      for (let i = 0; i < N; i++) {
+        if (i > 0)     ys[i - 1] += Ld[i];
+        if (i < N - 1) ys[i + 1] += Rd[i];
+      }
+    }
+    // conserve volume and keep the surface inside the glass
+    let mean = 0;
+    for (let i = 0; i < N; i++) mean += ys[i];
+    mean /= N;
+    const lim = VH * 0.36;
+    for (let i = 0; i < N; i++) ys[i] = clamp(ys[i] - mean, -lim, lim);
+
+    // ambient life
+    if (Math.random() < 0.3) vs[(Math.random() * N) | 0] += (Math.random() - 0.5) * 0.05;
+    if (frame % 70 === 0 && Math.random() < 0.8)
+      spawnBubble((Math.random() - 0.5) * R * 1.2, -R * 0.35, 0.6 + Math.random() * 1.2);
+
+    // bubbles
+    for (let i = bubbles.length - 1; i >= 0; i--) {
+      const b = bubbles[i];
+      b.vy = Math.max(b.vy - 0.025, -1.6 - b.r * 0.25);
+      b.y += b.vy;
+      b.ph += 0.12;
+      b.x = clamp(b.x + Math.sin(b.ph) * b.wob - ax * 0.4, -R + b.r + 1, R - b.r - 1);
+      if (b.y - b.r < surfaceAt(b.x)) { impulse(b.x, -0.25 * b.r, 1.2); bubbles.splice(i, 1); }
+    }
+    if (bubbles.length > 160) bubbles.splice(0, bubbles.length - 160);
+
+    // droplets
+    for (let i = drops.length - 1; i >= 0; i--) {
+      const d = drops[i];
+      d.vy += 0.35; d.y += d.vy;
+      if (d.y > surfaceAt(d.x)) {
+        impulse(d.x, d.vy * 0.9, 1.6);
+        for (let k = 0; k < 4; k++) spawnBubble(d.x + (Math.random() - 0.5) * 5, d.y + 6 + Math.random() * 8, 0.6 + Math.random());
+        drops.splice(i, 1);
+      }
+    }
+  }
+
+  // ---------- drawing ----------
+  function innerPath(r = R) {
+    ctx.beginPath();
+    ctx.moveTo(-r, -VH);
+    ctx.lineTo(-r, -R);
+    ctx.arc(0, -R, r, Math.PI, 0, true);
+    ctx.lineTo(r, -VH);
+  }
+
+  function drawVial(full) {
+    ctx.save();
+    ctx.translate(vial.x, vial.y - VH / 2);
+    ctx.rotate(vial.rot);
+    ctx.translate(0, VH / 2);
+
+    // interior tint
+    innerPath(); ctx.closePath();
+    ctx.fillStyle = 'rgba(200, 220, 255, 0.025)';
+    ctx.fill();
+
+    // water
+    ctx.save();
+    innerPath(); ctx.closePath(); ctx.clip();
+    const top = levelY - VH * 0.2;
+    const g = ctx.createLinearGradient(0, top, 0, 0);
+    g.addColorStop(0, 'rgba(110, 190, 255, 0.55)');
+    g.addColorStop(0.5, 'rgba(45, 120, 230, 0.62)');
+    g.addColorStop(1, 'rgba(18, 60, 160, 0.85)');
+    ctx.beginPath();
+    ctx.moveTo(-R - 4, 4);
+    ctx.lineTo(-R - 4, levelY + ys[0] + meniscus(xs[0]));
+    for (let i = 0; i < N; i++) ctx.lineTo(xs[i], levelY + ys[i] + meniscus(xs[i]));
+    ctx.lineTo(R + 4, levelY + ys[N - 1] + meniscus(xs[N - 1]));
+    ctx.lineTo(R + 4, 4);
+    ctx.closePath();
+    ctx.fillStyle = g;
+    ctx.fill();
+
+    if (full) {
+      // subsurface glow band + bright surface line
+      const surf = () => {
+        ctx.beginPath();
+        for (let i = 0; i < N; i++) ctx[i ? 'lineTo' : 'moveTo'](xs[i], levelY + ys[i] + meniscus(xs[i]));
+      };
+      ctx.save(); ctx.translate(0, 4); surf();
+      ctx.strokeStyle = 'rgba(150, 210, 255, 0.18)'; ctx.lineWidth = 7; ctx.stroke(); ctx.restore();
+      surf();
+      ctx.strokeStyle = 'rgba(215, 240, 255, 0.9)'; ctx.lineWidth = 1.5; ctx.stroke();
+
+      // bubbles
+      for (const b of bubbles) {
+        ctx.beginPath(); ctx.arc(b.x, b.y, b.r, 0, Math.PI * 2);
+        ctx.fillStyle = 'rgba(200, 235, 255, 0.12)'; ctx.fill();
+        ctx.strokeStyle = 'rgba(210, 240, 255, 0.55)'; ctx.lineWidth = 0.8; ctx.stroke();
+        ctx.beginPath(); ctx.arc(b.x - b.r * 0.35, b.y - b.r * 0.35, b.r * 0.3, 0, Math.PI * 2);
+        ctx.fillStyle = 'rgba(255, 255, 255, 0.7)'; ctx.fill();
+      }
+      // droplets
+      for (const d of drops) {
+        ctx.beginPath();
+        ctx.ellipse(d.x, d.y, 2.2, 2.2 + Math.min(d.vy * 0.3, 3), 0, 0, Math.PI * 2);
+        ctx.fillStyle = 'rgba(150, 210, 255, 0.85)'; ctx.fill();
+      }
+    }
+    ctx.restore();
+
+    // glass wall (ring between inner and outer outlines)
+    ctx.beginPath();
+    ctx.moveTo(-R - G, -VH); ctx.lineTo(-R - G, -R); ctx.arc(0, -R, R + G, Math.PI, 0, true); ctx.lineTo(R + G, -VH);
+    ctx.lineTo(R, -VH); ctx.lineTo(R, -R); ctx.arc(0, -R, R, 0, Math.PI, false); ctx.lineTo(-R, -VH);
+    ctx.closePath();
+    ctx.fillStyle = 'rgba(220, 235, 255, 0.10)'; ctx.fill();
+    innerPath(R + G);
+    ctx.strokeStyle = 'rgba(225, 238, 255, 0.42)'; ctx.lineWidth = 1.4; ctx.stroke();
+    innerPath(R);
+    ctx.strokeStyle = 'rgba(225, 238, 255, 0.16)'; ctx.lineWidth = 1; ctx.stroke();
+
+    // rim
+    const rw = R + G + 4;
+    ctx.beginPath(); ctx.roundRect(-rw, -VH - 7, rw * 2, 8, 4);
+    ctx.fillStyle = 'rgba(220, 235, 255, 0.14)'; ctx.fill();
+    ctx.strokeStyle = 'rgba(230, 240, 255, 0.5)'; ctx.lineWidth = 1.2; ctx.stroke();
+
+    if (full) {
+      // highlights
+      const hx = -R * 0.62, hw = R * 0.2;
+      const hg = ctx.createLinearGradient(hx, 0, hx + hw, 0);
+      hg.addColorStop(0, 'rgba(255,255,255,0)');
+      hg.addColorStop(0.5, 'rgba(255,255,255,0.28)');
+      hg.addColorStop(1, 'rgba(255,255,255,0)');
+      ctx.beginPath(); ctx.roundRect(hx, -VH + 16, hw, VH - 16 - R * 1.1, hw / 2);
+      ctx.fillStyle = hg; ctx.fill();
+      ctx.beginPath(); ctx.roundRect(R * 0.68, -VH + 24, 2, VH - 24 - R * 1.3, 1);
+      ctx.fillStyle = 'rgba(255,255,255,0.14)'; ctx.fill();
+
+      // graduation marks
+      ctx.strokeStyle = 'rgba(225, 238, 255, 0.2)'; ctx.lineWidth = 1;
+      const step = (VH - R * 1.6) / 12;
+      for (let k = 1; k <= 11; k++) {
+        const y = -R * 1.2 - k * step;
+        ctx.beginPath(); ctx.moveTo(R * (k % 2 ? 0.55 : 0.3), y); ctx.lineTo(R * 0.85, y); ctx.stroke();
+      }
+    }
+    ctx.restore();
+  }
+
+  function draw() {
+    ctx.fillStyle = BG;
+    ctx.fillRect(0, 0, W, H);
+
+    // reflection on the floor
+    ctx.save();
+    ctx.translate(0, 2 * floorY); ctx.scale(1, -1);
+    ctx.globalAlpha = 0.13;
+    drawVial(false);
+    ctx.restore();
+    const fade = ctx.createLinearGradient(0, floorY, 0, floorY + VH * 0.55);
+    fade.addColorStop(0, 'rgba(9,10,14,0)');
+    fade.addColorStop(1, 'rgba(9,10,14,1)');
+    ctx.fillStyle = fade;
+    ctx.fillRect(0, floorY, W, H - floorY);
+
+    // soft spotlight
+    const sp = ctx.createRadialGradient(vial.x, vial.y - VH * 0.5, 0, vial.x, vial.y - VH * 0.5, VH * 1.3);
+    sp.addColorStop(0, 'rgba(70, 110, 190, 0.10)');
+    sp.addColorStop(1, 'rgba(70, 110, 190, 0)');
+    ctx.fillStyle = sp; ctx.fillRect(0, 0, W, H);
+
+    // floor line
+    const fl = ctx.createLinearGradient(0, 0, W, 0);
+    fl.addColorStop(0, 'rgba(200,215,255,0)');
+    fl.addColorStop(0.5, 'rgba(200,215,255,0.10)');
+    fl.addColorStop(1, 'rgba(200,215,255,0)');
+    ctx.fillStyle = fl; ctx.fillRect(0, floorY, W, 1);
+
+    // blue glow where the vial meets the floor
+    const lift = clamp(1 - (floorY - vial.y) / 200, 0, 1);
+    ctx.save();
+    ctx.translate(vial.x, floorY); ctx.scale(1, 0.22);
+    const gl = ctx.createRadialGradient(0, 0, 0, 0, 0, R * 3.2);
+    gl.addColorStop(0, `rgba(80, 150, 255, ${0.28 * lift})`);
+    gl.addColorStop(1, 'rgba(80, 150, 255, 0)');
+    ctx.fillStyle = gl; ctx.beginPath(); ctx.arc(0, 0, R * 3.2, 0, Math.PI * 2); ctx.fill();
+    ctx.restore();
+
+    drawVial(true);
+  }
+
+  // ---------- loop ----------
+  let last = performance.now(), acc = 0;
+  function loop(now) {
+    acc = Math.min(acc + (now - last), 70);
+    last = now;
+    while (acc >= 1000 / 60) { step(); acc -= 1000 / 60; }
+    draw();
+    requestAnimationFrame(loop);
+  }
+  requestAnimationFrame(loop);
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,794 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>paint — stage 5: impasto</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #0b0b0d; overflow: hidden; }
+  canvas { display: block; width: 100vw; height: 100vh; }
+  #hud {
+    position: fixed; left: 16px; bottom: 14px; display: flex; gap: 6px;
+    font: 12px/1 ui-monospace, SFMono-Regular, Menlo, monospace; user-select: none;
+  }
+  #hud button {
+    font: inherit; color: #9a968c; background: rgba(12,12,14,.72); border: 1px solid #2a2a2e;
+    border-radius: 6px; padding: 7px 10px; cursor: pointer;
+  }
+  #hud button.on { color: #f1ead8; border-color: #6d6656; }
+  #hud button:disabled { opacity: .35; cursor: default; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="hud"></div>
+
+<!-- full-screen triangle, shared by every pass -->
+<script type="x-shader/x-vertex" id="vs">#version 300 es
+out vec2 vUv;
+void main() {
+  vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2));
+  vUv = p;
+  gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);
+}
+</script>
+
+<!-- PASS: scene. A small ray-marched landscape. -->
+<script type="x-shader/x-fragment" id="fs-scene">#version 300 es
+precision highp float;
+uniform vec2 uRes;
+uniform float uTime;
+in vec2 vUv;
+layout(location = 0) out vec4 outColor;
+layout(location = 1) out vec4 outFlow;   // stage 2: how to paint this pixel
+
+// Region ids stored in outFlow.a
+const float R_SKY = 0.0, R_WATER = 0.34, R_GROUND = 0.67, R_TREE = 1.0;
+
+const vec3 SUN_DIR = normalize(vec3(0.34, 0.15, 1.0));
+const vec3 SUN_COL = vec3(1.0, 0.82, 0.6) * 1.9;
+const float WATER = -1.2;
+const float CLOUD_SPEED = 0.012;   // radians of sky per second
+const float CLOUD_MORPH = 0.03;    // how fast cloud shapes change
+
+float hash(vec2 p) { vec3 p3 = fract(vec3(p.xyx) * 0.1031); p3 += dot(p3, p3.yzx + 33.33); return fract((p3.x + p3.y) * p3.z); }
+float noise(vec2 p) {
+  vec2 i = floor(p), f = fract(p), u = f * f * (3.0 - 2.0 * f);
+  return mix(mix(hash(i), hash(i + vec2(1, 0)), u.x), mix(hash(i + vec2(0, 1)), hash(i + 1.0), u.x), u.y);
+}
+const mat2 ROT = mat2(1.6, 1.2, -1.2, 1.6);
+float fbm(vec2 p, int oct) {
+  float s = 0.0, a = 0.5;
+  for (int i = 0; i < 7; i++) { if (i >= oct) break; s += a * noise(p); p = ROT * p; a *= 0.5; }
+  return s;
+}
+
+// Terrain: rolling hills with a shallow valley that holds a lake.
+float terrain(vec2 p, int oct) {
+  float hills = fbm(p * 0.016 + vec2(3.0, 7.0), oct) * 30.0 - 9.0;
+  float valley = abs(p.x - 6.0 - 9.0 * sin(p.y * 0.025));
+  float v = smoothstep(6.0, 45.0, valley);
+  return mix(-3.0 + hills * 0.08, hills, v);
+}
+
+// A few trees: trunk + lumpy canopy.
+const int NT = 4;
+const vec3 TREES[NT] = vec3[NT](vec3(-15.0, 0.0, 34.0), vec3(-21.0, 0.0, 43.0), vec3(30.0, 0.0, 62.0), vec3(-9.0, 0.0, 58.0));
+vec3 treeBase(int i) { vec3 t = TREES[i]; t.y = terrain(t.xz, 4); return t; }
+float sdTrees(vec3 p, out float isLeaf) {
+  float d = 1e5; isLeaf = 0.0;
+  for (int i = 0; i < NT; i++) {
+    vec3 b = treeBase(i);
+    float s = 1.0 + 0.25 * float(i % 2);
+    vec3 q = p - b;
+    float trunk = max(length(q.xz) - 0.35 * s, abs(q.y - 2.5 * s) - 2.5 * s);
+    vec3 c = q - vec3(0.0, 6.2 * s, 0.0);
+    float canopy = length(c * vec3(1.0, 1.15, 1.0)) - 3.4 * s;
+    canopy = min(canopy, length(c - vec3(1.9, -0.9, 0.6) * s) - 2.3 * s);
+    canopy = min(canopy, length(c - vec3(-1.7, -0.6, -0.4) * s) - 2.5 * s);
+    canopy += (noise(p.xz * 1.3 + p.y) - 0.5) * 0.7;
+    if (canopy < d) { d = canopy; isLeaf = 1.0; }
+    if (trunk < d) { d = trunk; isLeaf = 0.0; }
+  }
+  return d;
+}
+
+vec3 skyCore(vec3 rd, float rings) {
+  float h = max(rd.y, 0.0);
+  // deeper blue overhead, warm at the horizon
+  vec3 col = mix(vec3(0.98, 0.7, 0.45), vec3(0.22, 0.4, 0.75), smoothstep(0.0, 0.16, h));
+  col = mix(col, vec3(0.07, 0.15, 0.45), smoothstep(0.12, 0.4, h));
+  float mu = max(dot(rd, SUN_DIR), 0.0);
+  // sun glow painted in stepped rings (like a painter's halo), with a slight wobble
+  float ang = acos(clamp(dot(rd, SUN_DIR), -1.0, 1.0));
+  ang += (noise(rd.xy * 9.0 + uTime * 0.05) - 0.5) * 0.02;   // wobble (continuous, no seam)
+  float glow = exp(-ang / 0.22);
+  float band = floor(glow * 6.0);
+  float steps = band / 6.0 + smoothstep(0.55, 1.0, fract(glow * 6.0)) / 6.0;
+  float ringMask = smoothstep(0.25, 0.5, glow);            // rings only close to the sun
+  // alternate warm and pale rings so neighbouring bands read as separate strokes
+  vec3 ringTint = mod(band, 2.0) < 1.0 ? vec3(1.0, 0.78, 0.5) : vec3(1.0, 0.95, 0.85);
+  col += ringTint * mix(glow * 0.45, steps * 0.5, rings * ringMask);
+  col += SUN_COL * (smoothstep(0.045, 0.035, ang) * 1.6 + exp(-ang / 0.5) * 0.04);
+  // puffy clouds in (azimuth, elevation) space: rounded tops, flatter bases
+  if (rd.y > 0.0) {
+    float el = rd.y;
+    // the whole cloud field drifts right-to-left (~a screen width per minute)
+    float az = atan(rd.x, rd.z) + uTime * CLOUD_SPEED;
+    vec2 q = vec2(az * 4.0, el * 8.0);
+    float base = 0.07 + 0.12 * noise(vec2(az * 2.5, 3.0));                  // cloud floor varies slowly
+    // shapes slowly billow: the noise is scrolled through a second axis over time
+    float body = fbm(q * 1.6 + 2.0 + vec2(0.0, uTime * CLOUD_MORPH), 5);
+    float cluster = noise(vec2(az * 5.0 + 7.0, 1.0));                       // some clouds, some gaps
+    float dens = body * smoothstep(base - 0.01, base + 0.05, el)           // flat bottom
+                      * (1.0 - smoothstep(base + 0.03, base + 0.11 + 0.12 * cluster, el))   // rounded top
+                      + (cluster - 0.55) * 0.7;
+    float c = smoothstep(0.38, 0.46, dens);
+    float up = clamp((el - base) / (0.06 + 0.1 * cluster), 0.0, 1.0);                         // brighter toward the top
+    float sunSide = clamp(0.5 + 0.5 * dot(normalize(vec2(rd.x - SUN_DIR.x, 0.0) + vec2(1e-4, 0.0)), vec2(-1.0, 0.0)), 0.0, 1.0);
+    vec3 shadowCol = vec3(0.45, 0.47, 0.62);
+    vec3 litCol = vec3(1.25, 1.08, 0.92);
+    vec3 cc = mix(shadowCol, litCol, smoothstep(0.15, 0.85, up * 0.75 + sunSide * 0.2 + (body - 0.5) * 1.2));
+    col = mix(col, cc, c * smoothstep(0.0, 0.05, el));
+  }
+  return col;
+}
+
+vec3 sky(vec3 rd) { return skyCore(rd, 1.0); }
+vec3 hazeSky(vec3 rd) { return skyCore(rd, 0.0); }   // smooth glow for distance haze
+
+float shadow(vec3 ro, vec3 rd) {
+  float res = 1.0, t = 0.5;
+  for (int i = 0; i < 40; i++) {
+    vec3 p = ro + rd * t;
+    float leaf;
+    float d = min(p.y - terrain(p.xz, 4), sdTrees(p, leaf));
+    res = min(res, 10.0 * d / t);
+    if (res < 0.01 || t > 120.0) break;
+    t += clamp(d, 0.3, 6.0);
+  }
+  return clamp(res, 0.0, 1.0);
+}
+
+vec3 terrainNormal(vec2 p) {
+  float e = 0.08;
+  return normalize(vec3(terrain(p - vec2(e, 0), 7) - terrain(p + vec2(e, 0), 7), 2.0 * e,
+                        terrain(p - vec2(0, e), 7) - terrain(p + vec2(0, e), 7)));
+}
+vec3 treeNormal(vec3 p) {
+  vec2 e = vec2(0.05, 0.0); float l;
+  return normalize(vec3(sdTrees(p + e.xyy, l) - sdTrees(p - e.xyy, l), sdTrees(p + e.yxy, l) - sdTrees(p - e.yxy, l), sdTrees(p + e.yyx, l) - sdTrees(p - e.yyx, l)));
+}
+
+vec3 shade(vec3 p, vec3 n, vec3 albedo, vec3 rd) {
+  float dif = max(dot(n, SUN_DIR), 0.0);
+  float sh = dif > 0.0 ? shadow(p + n * 0.1, SUN_DIR) : 0.0;
+  vec3 amb = mix(vec3(0.18, 0.16, 0.2), vec3(0.3, 0.4, 0.58), 0.5 + 0.5 * n.y);
+  float bounce = max(dot(n, normalize(vec3(-SUN_DIR.x, 0.0, -SUN_DIR.z))), 0.0) * 0.12;
+  return albedo * (SUN_COL * dif * sh + amb + bounce * vec3(0.9, 0.6, 0.35));
+}
+
+// Camera (shared by main and the flow helpers)
+const vec3 RO = vec3(0.0, 4.0, -6.0);
+const float FOCAL = 1.35;
+vec3 FW, RT, UP;
+
+// Screen-space direction of a 3D direction `d` taken at world point `p`.
+vec2 screenDir(vec3 p, vec3 d) {
+  vec3 a = p - RO, b = a + d * 0.05;
+  vec2 sa = vec2(dot(a, RT), dot(a, UP)) / dot(a, FW);
+  vec2 sb = vec2(dot(b, RT), dot(b, UP)) / dot(b, FW);
+  vec2 s = sb - sa;
+  return length(s) > 1e-6 ? normalize(s) : vec2(1.0, 0.0);
+}
+
+// Strokes have no head or tail (0° and 180° are the same stroke), so store the
+// doubled angle. Its length is "coherence": how strongly to follow it.
+vec2 encodeDir(vec2 d, float coherence) {
+  float a = 2.0 * atan(d.y, d.x);
+  return vec2(cos(a), sin(a)) * coherence * 0.5 + 0.5;
+}
+
+void main() {
+  vec2 uv = (vUv * uRes - 0.5 * uRes) / uRes.y;
+  vec3 ro = RO;
+  FW = normalize(vec3(0.0, -0.06, 1.0)); RT = normalize(cross(vec3(0, 1, 0), FW)); UP = cross(FW, RT);
+  vec3 fw = FW, rt = RT, up = UP;
+  vec3 rd = normalize(fw * FOCAL + rt * uv.x + up * uv.y);
+
+  // march terrain
+  float t = 0.0, tHit = -1.0;
+  for (int i = 0; i < 220; i++) {
+    vec3 p = ro + rd * t;
+    float d = p.y - terrain(p.xz, 4);
+    if (d < 0.002 * t) { tHit = t; break; }
+    t += 0.45 * d;
+    if (t > 600.0) break;
+  }
+  // march trees (bounded)
+  float tTree = -1.0, leaf = 0.0;
+  t = 20.0;
+  for (int i = 0; i < 90; i++) {
+    vec3 p = ro + rd * t;
+    float d = sdTrees(p, leaf);
+    if (d < 0.01) { tTree = t; break; }
+    t += d * 0.8;
+    if (t > 90.0) break;
+  }
+  float tWater = rd.y < 0.0 ? (WATER - ro.y) / rd.y : -1.0;
+
+  float tMax = 1e9;
+  int kind = 0; // 0 sky, 1 ground, 2 tree, 3 water
+  if (tHit > 0.0) { tMax = tHit; kind = 1; }
+  if (tTree > 0.0 && tTree < tMax) { tMax = tTree; kind = 2; }
+  if (tWater > 0.0 && tWater < tMax) { tMax = tWater; kind = 3; }
+
+  vec3 col;
+  // flow defaults: horizontal, large, sky
+  vec2 dir = vec2(1.0, 0.0);
+  float coh = 1.0, size = 1.0, region = R_SKY;
+  if (kind == 0) {
+    col = sky(rd);
+    // long horizontal sweeps that undulate gently, a little steeper away from the horizon
+    float wob = (fbm(vec2(uv.x * 2.0, uv.y * 5.0) + 4.0, 3) - 0.5) * 0.9;
+    dir = vec2(cos(wob), sin(wob));
+    // around the sun, strokes curl into concentric rings and get smaller
+    vec2 sunUv = FOCAL * vec2(dot(SUN_DIR, RT), dot(SUN_DIR, UP)) / dot(SUN_DIR, FW);
+    vec2 dv = uv - sunUv;
+    float r = length(dv);
+    vec2 ring = r > 1e-4 ? vec2(-dv.y, dv.x) / r : vec2(1.0, 0.0);
+    float k = exp(-pow(r / 0.32, 1.5));            // 1 at the sun → 0 far away
+    // blend in doubled-angle space so opposite-pointing strokes don't cancel
+    vec2 d2a = vec2(dir.x * dir.x - dir.y * dir.y, 2.0 * dir.x * dir.y);
+    vec2 d2b = vec2(ring.x * ring.x - ring.y * ring.y, 2.0 * ring.x * ring.y);
+    vec2 d2 = normalize(mix(d2a, d2b, k) + vec2(1e-5, 0.0));
+    float ha = 0.5 * atan(d2.y, d2.x);
+    dir = vec2(cos(ha), sin(ha));
+    size = mix(1.0, 0.4, k);
+    coh = smoothstep(0.03, 0.09, r);               // round dabs on the sun itself
+  } else {
+    vec3 p = ro + rd * tMax;
+    if (kind == 1) {
+      vec3 n = terrainNormal(p.xz);
+      // follow the hill's contour lines: horizontal in world, perpendicular to the slope
+      vec3 contour = normalize(vec3(n.z, 0.0, -n.x) + vec3(1e-4, 0.0, 0.0));
+      dir = screenDir(p, contour);
+      float slope = 1.0 - n.y;
+      coh = mix(0.55, 1.0, smoothstep(0.02, 0.15, slope));
+      size = mix(0.75, 0.35, exp(-tMax * 0.015));   // far = bigger, looser
+      region = R_GROUND;
+      float g = fbm(p.xz * 0.12, 4);
+      vec3 grass = mix(vec3(0.24, 0.36, 0.12), vec3(0.55, 0.52, 0.2), g);
+      vec3 rock = vec3(0.42, 0.37, 0.33);
+      vec3 alb = mix(rock, grass, smoothstep(0.72, 0.88, n.y));
+      alb = mix(alb, vec3(0.5, 0.45, 0.32), smoothstep(WATER + 0.6, WATER + 0.1, p.y)); // shore
+      col = shade(p, n, alb, rd);
+    } else if (kind == 2) {
+      vec3 n = treeNormal(p);
+      vec3 alb = leaf > 0.5 ? mix(vec3(0.12, 0.24, 0.08), vec3(0.3, 0.38, 0.1), noise(p.xz * 2.0 + p.y)) : vec3(0.22, 0.15, 0.1);
+      col = shade(p, n, alb, rd);
+      if (leaf > 0.5) {
+        // wrap around the canopy: perpendicular to the normal as seen on screen
+        vec2 ns = vec2(dot(n, RT), dot(n, UP));
+        dir = length(ns) > 1e-3 ? normalize(vec2(-ns.y, ns.x)) : vec2(1.0, 0.0);
+        coh = clamp(length(ns) * 1.4, 0.3, 1.0);
+      } else {
+        dir = vec2(0.0, 1.0);                           // trunks: vertical
+      }
+      size = 0.15;
+      region = R_TREE;
+    } else {
+      dir = vec2(1.0, 0.0);                             // water: flat horizontal strokes
+      size = 0.6;
+      region = R_WATER;
+      vec2 w = p.xz * vec2(0.6, 1.6) + vec2(0.0, uTime * 0.25);
+      vec3 n = normalize(vec3((noise(w) - 0.5) * 0.12, 1.0, (noise(w + 9.1) - 0.5) * 0.12));
+      vec3 r = reflect(rd, n);
+      float fr = 0.04 + 0.96 * pow(1.0 - max(dot(-rd, n), 0.0), 5.0);
+      vec3 deep = vec3(0.06, 0.12, 0.14);
+      // reflect trees/terrain roughly: march a short reflection of terrain
+      vec3 refl = sky(r);
+      float tr = 0.5;
+      for (int i = 0; i < 60; i++) {
+        vec3 q = p + r * tr;
+        float d = q.y - terrain(q.xz, 3);
+        if (d < 0.01) { refl = shade(q, terrainNormal(q.xz), vec3(0.3, 0.36, 0.15), r) * 0.8; break; }
+        tr += max(0.4 * d, 0.2);
+        if (tr > 200.0) break;
+      }
+      col = mix(deep, refl, fr * 0.9 + 0.1);
+    }
+    float fog = 1.0 - exp(-tMax * 0.006);
+    col = mix(col, hazeSky(normalize(vec3(rd.x, 0.02, rd.z))), fog);
+    // haze dissolves into the sky: drift toward horizontal, larger strokes
+    dir = normalize(mix(dir, vec2(sign(dir.x + 1e-4), 0.0), fog * 0.8));
+    size = mix(size, 1.0, fog * 0.7);
+  }
+
+  col = col / (1.0 + col * 0.35);        // gentle tone map
+  col = pow(col, vec3(1.0 / 1.25));
+  outColor = vec4(col, 1.0);
+  outFlow = vec4(encodeDir(dir, coh), size, region);
+}
+</script>
+
+<!-- PASS: show a texture on screen -->
+<script type="x-shader/x-fragment" id="fs-show">#version 300 es
+precision highp float;
+uniform sampler2D uTex;
+in vec2 vUv;
+out vec4 outColor;
+void main() { outColor = vec4(texture(uTex, vUv).rgb, 1.0); }
+</script>
+
+<!-- PASS (stage 3): smooth the flow so neighbouring strokes agree.
+     Averages the doubled-angle vectors around each pixel, only within the same region. -->
+<script type="x-shader/x-fragment" id="fs-flowsmooth">#version 300 es
+precision highp float;
+uniform sampler2D uFlow;
+uniform vec2 uTexel;
+uniform float uStep;
+in vec2 vUv;
+out vec4 outColor;
+void main() {
+  vec4 c = texture(uFlow, vUv);
+  vec2 sum = vec2(0.0); float w = 0.0;
+  for (int j = -3; j <= 3; j++)
+  for (int i = -3; i <= 3; i++) {
+    vec4 f = texture(uFlow, vUv + vec2(i, j) * uStep * uTexel);
+    if (abs(f.a - c.a) > 0.1) continue;            // don't blend across region edges
+    float k = exp(-float(i * i + j * j) / 8.0);
+    sum += (f.xy * 2.0 - 1.0) * k; w += k;
+  }
+  vec2 o = sum / max(w, 1e-4);
+  outColor = vec4(o * 0.5 + 0.5, c.z, c.a);
+}
+</script>
+
+<!-- PASS (stage 3): anisotropic Kuwahara filter.
+     Around each pixel, an ellipse stretched along the stroke direction is split into
+     four quadrants. Each quadrant gets a mean colour and a variance. The flattest
+     (lowest-variance) quadrants win, so the output is flat patches of colour whose
+     edges stay sharp and whose texture follows the flow. -->
+<script type="x-shader/x-fragment" id="fs-kuwahara">#version 300 es
+precision highp float;
+uniform sampler2D uScene;
+uniform sampler2D uFlow;
+uniform vec2 uTexel;
+uniform float uRadius;
+in vec2 vUv;
+out vec4 outColor;
+
+void main() {
+  vec4 flow = texture(uFlow, vUv);
+  vec2 o = flow.xy * 2.0 - 1.0;
+  float coh = clamp(length(o), 0.0, 1.0);
+  float ang = 0.5 * atan(o.y, o.x);
+  vec2 along = vec2(cos(ang), sin(ang)), across = vec2(-along.y, along.x);
+  float radius = uRadius * mix(0.7, 1.6, flow.z);       // bigger strokes → bigger patches
+  float stretch = mix(1.0, 2.3, coh);                   // coherent flow → longer ellipse
+  vec2 A = along * radius * stretch * uTexel;
+  vec2 B = across * radius / stretch * uTexel;
+
+  vec3 m[4]; vec3 s[4]; float w[4];
+  for (int k = 0; k < 4; k++) { m[k] = vec3(0.0); s[k] = vec3(0.0); w[k] = 0.0; }
+
+  const int N = 4;
+  for (int j = -N; j <= N; j++)
+  for (int i = -N; i <= N; i++) {
+    float a = float(i) / float(N), b = float(j) / float(N);
+    float r2 = a * a + b * b;
+    if (r2 > 1.0) continue;
+    vec3 c = texture(uScene, vUv + A * a + B * b).rgb;
+    float g = exp(-r2 * 2.0);
+    // quadrant membership; samples on an axis count half toward each side
+    float px = i > 0 ? 1.0 : i < 0 ? 0.0 : 0.5;
+    float py = j > 0 ? 1.0 : j < 0 ? 0.0 : 0.5;
+    float q[4] = float[4](px * py, (1.0 - px) * py, (1.0 - px) * (1.0 - py), px * (1.0 - py));
+    for (int k = 0; k < 4; k++) {
+      float wk = g * q[k];
+      m[k] += c * wk; s[k] += c * c * wk; w[k] += wk;
+    }
+  }
+
+  vec3 col = vec3(0.0); float tot = 0.0;
+  for (int k = 0; k < 4; k++) {
+    vec3 mean = m[k] / w[k];
+    float v = dot(abs(s[k] / w[k] - mean * mean), vec3(1.0));
+    float wt = 1.0 / (1.0 + pow(v * 900.0, 2.0));       // sharply prefer the flattest quadrant
+    col += mean * wt; tot += wt;
+  }
+  col /= tot;
+
+  // slight posterise: paint is mixed in a limited number of tones
+  float levels = mix(26.0, 18.0, step(flow.a, 0.17));
+  // soft rounding: tones cluster toward the palette without hard step lines
+  vec3 x = col * levels;
+  vec3 soft = (floor(x) + smoothstep(0.25, 0.75, fract(x))) / levels;
+  col = mix(col, soft, 0.35);
+  outColor = vec4(col, 1.0);
+}
+</script>
+
+<!-- PASS (stage 4): brush dabs.
+     The screen is divided into cells; each cell owns one dab with a jittered centre,
+     an angle from the flow map, a length/width from the stroke size and a random
+     paint order. Each pixel checks the 5×5 nearby cells, finds the topmost dab that
+     covers it, and paints that dab's colour (picked up at the dab's centre). -->
+<script type="x-shader/x-fragment" id="fs-dabs">#version 300 es
+precision highp float;
+uniform sampler2D uPatches;   // stage 3 output, full resolution
+uniform sampler2D uFlow;      // smoothed flow, scene resolution
+uniform vec2 uRes;            // canvas pixels
+uniform float uDpr;
+in vec2 vUv;
+layout(location = 0) out vec4 outColor;
+layout(location = 1) out vec4 outHeight;   // stage 5: paint thickness, packed into 16 bits
+
+float hash12(vec2 p) { vec3 p3 = fract(vec3(p.xyx) * 0.1031); p3 += dot(p3, p3.yzx + 33.33); return fract((p3.x + p3.y) * p3.z); }
+vec2 hash22(vec2 p) { vec3 p3 = fract(vec3(p.xyx) * vec3(0.1031, 0.103, 0.0973)); p3 += dot(p3, p3.yzx + 33.33); return fract((p3.xx + p3.yz) * p3.zy); }
+float noise(vec2 p) {
+  vec2 i = floor(p), f = fract(p), u = f * f * (3.0 - 2.0 * f);
+  return mix(mix(hash12(i), hash12(i + vec2(1, 0)), u.x), mix(hash12(i + vec2(0, 1)), hash12(i + 1.0), u.x), u.y);
+}
+
+// Region at a pixel, without filtering (filtering would blend region ids at edges).
+float regionAt(vec2 px) {
+  ivec2 size = textureSize(uFlow, 0);
+  return texelFetch(uFlow, clamp(ivec2(px / uRes * vec2(size)), ivec2(0), size - 1), 0).a;
+}
+
+// One dab per cell: centre, direction, half-size, order.
+struct Dab { vec2 center; vec2 along; vec2 size; float order; float seed; float region; };
+Dab dabFor(vec2 id, float cell) {
+  Dab d;
+  vec2 j = hash22(id);
+  d.center = (id + 0.5 + (j - 0.5) * 0.9) * cell;
+  vec4 f = texture(uFlow, d.center / uRes);
+  vec2 o = f.xy * 2.0 - 1.0;
+  float ang = 0.5 * atan(o.y, o.x) + (j.x - 0.5) * 0.28;          // follow the flow, slightly loosely
+  d.along = vec2(cos(ang), sin(ang)) * (hash12(id + 3.7) < 0.5 ? 1.0 : -1.0);   // which end tapers
+  float s = mix(0.4, 1.0, f.z);
+  d.size = vec2(mix(11.0, 27.0, s) * (0.85 + j.y * 0.3),          // half length
+                mix(3.4, 7.5, s) * (0.85 + j.x * 0.3)) * uDpr;    // half width
+  float coh = length(o);
+  d.size.x = mix(d.size.y * 1.3, d.size.x, smoothstep(0.1, 0.5, coh));   // no direction → roundish dab
+  d.order = hash12(id + 7.13);
+  d.seed = hash12(id + 19.19);
+  d.region = regionAt(d.center);
+  return d;
+}
+
+// Stage 5: thickness of paint inside a dab (local: along/across in -1..1).
+float dabRelief(vec2 local, vec2 size, float order, float seed, float region) {
+  float across = abs(local.y);
+  // rounded body, thinning off at both ends
+  float body = sqrt(max(1.0 - across * across, 0.0)) * (1.0 - smoothstep(0.8, 1.0, abs(local.x)));
+  // bristle grooves running along the stroke; wide strokes show them more
+  float groove = 1.0 - abs(noise(vec2(local.x * 0.8, local.y * 4.2) + seed * 61.0) * 2.0 - 1.0);
+  float bristles = mix(0.45, groove * groove, 1.0 - smoothstep(0.45, 0.9, 4.2 / size.y));
+  // ridge where paint piles up as the brush lifts off
+  float lipWidth = max(0.12, 1.6 / size.x);
+  float lip = exp(-pow((local.x - 0.8) / lipWidth, 2.0)) * (1.0 - across * 0.7) * 0.12 / lipWidth;
+  // paint pushed to the sides of the stroke
+  float banks = smoothstep(0.6, 0.86, across) * (1.0 - smoothstep(0.86, 1.0, across)) * smoothstep(0.6, 1.4, 0.14 * size.y);
+  float gain = region < 0.17 ? 0.8 : region > 0.83 ? 0.75 : 1.0;   // sky & trees a little flatter
+  return (0.4 * body + 0.18 * bristles * body + 0.15 * lip + 0.1 * banks + order * 0.04) * gain;
+}
+
+// Is pixel offset `d` inside the dab? Returns local coords (along, across) in -1..1 and an edge distance.
+bool insideDab(vec2 d, vec2 along, vec2 size, out vec2 local, out float edge) {
+  float a = dot(d, along) / size.x;
+  if (abs(a) >= 1.0) return false;
+  float taper = 1.0 - 0.35 * smoothstep(0.1, 1.0, a);             // narrower toward the + end
+  float b = dot(d, vec2(-along.y, along.x)) / (size.y * taper);
+  float k = pow(abs(a), 2.6) + b * b;                             // squarish ends, round sides
+  local = vec2(a, b);
+  edge = 1.0 - k;
+  return k < 1.0;
+}
+
+void main() {
+  vec2 px = vUv * uRes;
+  vec3 base = texture(uPatches, vUv).rgb;
+  float region = regionAt(px);
+
+  float cell = 16.0 * uDpr;
+  vec2 c0 = floor(px / cell);
+  float best = -1.0, second = -1.0;
+  Dab top; vec2 topLocal = vec2(0.0); float topEdge = 0.0;
+  float underRelief = 0.0;                                          // thickness of the dab beneath the top one
+  for (int j = -2; j <= 2; j++)
+  for (int i = -2; i <= 2; i++) {
+    vec2 id = c0 + vec2(i, j);
+    Dab d = dabFor(id, cell);
+    if (d.order <= second) continue;
+    if (abs(d.region - region) > 0.1) continue;                    // keep silhouettes clean
+    vec2 local; float edge;
+    if (insideDab(px - d.center, d.along, d.size, local, edge)) {
+      float r = dabRelief(local, d.size, d.order, d.seed, d.region) * smoothstep(0.0, 0.6, edge);
+      if (d.order > best) {
+        if (best >= 0.0) underRelief = dabRelief(topLocal, top.size, top.order, top.seed, top.region) * smoothstep(0.0, 0.6, topEdge);
+        second = best;
+        best = d.order; top = d; topLocal = local; topEdge = edge;
+      } else {
+        second = d.order; underRelief = r;
+      }
+    }
+  }
+
+  vec3 col = base;
+  float height = 0.0;
+  if (best >= 0.0) {
+    // the top dab's edge fades into the paint beneath it, not into bare canvas
+    float topRelief = dabRelief(topLocal, top.size, top.order, top.seed, top.region);
+    height = mix(underRelief, topRelief, smoothstep(0.0, 0.6, topEdge));
+    vec3 paint = texture(uPatches, top.center / uRes).rgb * (0.96 + top.seed * 0.08);
+    vec3 dab = mix(base, paint, 0.55);
+    // faint bristle streaks running along the stroke
+    float bristle = noise(vec2(topLocal.x * 1.5, topLocal.y * 5.0) + top.seed * 61.0) - 0.5;
+    dab *= 1.0 + bristle * 0.06 - 0.04 * topLocal.x;
+    col = mix(base, dab, smoothstep(0.0, 0.35, topEdge));         // soft edge
+  }
+  outColor = vec4(col, 1.0);
+  float h = clamp(height * 0.5, 0.0, 1.0) * 255.0;            // 0..2 → 16-bit across two channels
+  outHeight = vec4(floor(h) / 255.0, fract(h), 0.0, 1.0);
+}
+</script>
+
+<!-- PASS (stage 5): impasto lighting.
+     Height = paint thickness (from the dabs) + canvas weave. A surface normal comes from
+     how height changes between neighbouring pixels; then ordinary diffuse + specular
+     lighting makes the ridges catch the light. -->
+<script type="x-shader/x-fragment" id="fs-impasto">#version 300 es
+precision highp float;
+uniform sampler2D uColor;
+uniform sampler2D uHeight;
+uniform vec2 uRes;
+uniform float uDpr;
+uniform float uRelief;
+uniform vec3 uLight;      // direction toward the light, z = out of the canvas
+uniform float uTime;
+in vec2 vUv;
+out vec4 outColor;
+
+float hash12(vec2 p) { vec3 p3 = fract(vec3(p.xyx) * 0.1031); p3 += dot(p3, p3.yzx + 33.33); return fract((p3.x + p3.y) * p3.z); }
+float noise(vec2 p) {
+  vec2 i = floor(p), f = fract(p), u = f * f * (3.0 - 2.0 * f);
+  return mix(mix(hash12(i), hash12(i + vec2(1, 0)), u.x), mix(hash12(i + vec2(0, 1)), hash12(i + 1.0), u.x), u.y);
+}
+// woven canvas texture
+float canvasGrain(vec2 px) {
+  vec2 weave = sin(px / uDpr * vec2(1.05, 1.15));
+  return weave.x * weave.y * 0.5 + (noise(px / uDpr * 0.7) - 0.5);
+}
+float heightAt(ivec2 p) {
+  p = clamp(p, ivec2(0), ivec2(uRes) - 1);
+  vec2 h = texelFetch(uHeight, p, 0).rg;
+  return (h.r + h.g / 255.0) * 2.0 + canvasGrain(vec2(p)) * 0.012;
+}
+
+void main() {
+  ivec2 p = ivec2(gl_FragCoord.xy);
+  vec3 base = texelFetch(uColor, p, 0).rgb;
+  float dx = (heightAt(p + ivec2(1, 0)) - heightAt(p - ivec2(1, 0))) * 0.5;
+  float dy = (heightAt(p + ivec2(0, 1)) - heightAt(p - ivec2(0, 1))) * 0.5;
+  vec3 n = normalize(vec3(-dx * uRelief * uDpr, -dy * uRelief * uDpr, 1.0));
+
+  vec3 L = normalize(uLight);
+  vec3 H = normalize(L + vec3(0.0, 0.0, 1.0));
+  float diffuse = dot(n, L) - L.z;                                   // 0 on flat canvas
+  float spec = max(pow(max(dot(n, H), 0.0), 18.0) - pow(H.z, 18.0), 0.0);
+  vec3 col = base * (1.0 + diffuse * 0.65) + vec3(1.0, 0.95, 0.85) * spec * 0.12;
+  col *= 1.0 + canvasGrain(vec2(p)) * 0.03;
+  col += (hash12(vec2(p) + fract(uTime * 3.7) * 97.0) - 0.5) / 255.0;  // dither
+  outColor = vec4(col, 1.0);
+}
+</script>
+
+<!-- VIEW: flow map drawn as one tick per cell over a dimmed scene -->
+<script type="x-shader/x-fragment" id="fs-flowview">#version 300 es
+precision highp float;
+uniform sampler2D uScene;
+uniform sampler2D uFlow;
+uniform vec2 uRes;
+uniform float uCell;
+in vec2 vUv;
+out vec4 outColor;
+
+vec3 regionColor(float r) {
+  if (r < 0.17) return vec3(0.55, 0.75, 1.0);   // sky
+  if (r < 0.5)  return vec3(0.35, 0.95, 0.95);  // water
+  if (r < 0.83) return vec3(1.0, 0.85, 0.4);    // ground
+  return vec3(0.6, 1.0, 0.45);                  // tree
+}
+
+void main() {
+  vec2 px = vUv * uRes;
+  vec3 col = texture(uScene, vUv).rgb * 0.28;
+  vec2 cell = floor(px / uCell);
+  vec2 c = (cell + 0.5) * uCell;
+  vec4 f = texture(uFlow, c / uRes);
+  vec2 o = f.xy * 2.0 - 1.0;
+  float coh = clamp(length(o), 0.0, 1.0);
+  float ang = 0.5 * atan(o.y, o.x);                 // undo the doubled angle
+  vec2 d = vec2(cos(ang), sin(ang));
+  float halfLen = uCell * mix(0.18, 0.46, f.z);     // tick length shows stroke size
+  vec2 q = px - c;
+  float t = clamp(dot(q, d), -halfLen, halfLen);
+  float dist = length(q - d * t);
+  float a = smoothstep(1.4, 0.4, dist) * mix(0.45, 1.0, coh);
+  col = mix(col, regionColor(f.a), a);
+  outColor = vec4(col, 1.0);
+}
+</script>
+
+<script>
+'use strict';
+// Show any failure on the page instead of failing silently.
+function showError(msg) {
+  let el = document.getElementById('err');
+  if (!el) {
+    el = document.createElement('pre'); el.id = 'err';
+    Object.assign(el.style, { position: 'fixed', top: '12px', left: '12px', right: '12px', margin: 0, padding: '12px 14px',
+      background: 'rgba(40,10,10,.92)', color: '#ffb4a8', font: '12px/1.45 ui-monospace, Menlo, monospace',
+      border: '1px solid #7a3030', borderRadius: '8px', whiteSpace: 'pre-wrap', zIndex: 10, maxHeight: '60vh', overflow: 'auto' });
+    document.body.appendChild(el);
+  }
+  el.textContent += (el.textContent ? '\n\n' : '') + msg;
+}
+addEventListener('error', e => showError('JS error: ' + e.message + (e.lineno ? `  (line ${e.lineno})` : '')));
+
+const canvas = document.getElementById('c');
+canvas.addEventListener('webglcontextlost', e => { e.preventDefault(); showError('WebGL context lost — the GPU reset the page (often a frame that took too long). Reload to retry.'); });
+const gl = canvas.getContext('webgl2', { antialias: false, alpha: false });
+if (!gl) document.body.innerHTML = '<p style="color:#ccc;font:14px sans-serif;padding:24px">WebGL2 is not available.</p>';
+
+// ---------- GL helpers ----------
+function compile(type, src) {
+  const s = gl.createShader(type);
+  gl.shaderSource(s, src); gl.compileShader(s);
+  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error('shader compile failed (' + compiling + '):\n' + gl.getShaderInfoLog(s));
+  return s;
+}
+const vsSrc = document.getElementById('vs').textContent;
+let compiling = '';
+function program(fsId) {
+  compiling = fsId;
+  const p = gl.createProgram();
+  gl.attachShader(p, compile(gl.VERTEX_SHADER, vsSrc));
+  gl.attachShader(p, compile(gl.FRAGMENT_SHADER, document.getElementById(fsId).textContent));
+  gl.linkProgram(p);
+  if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error('program link failed (' + fsId + '):\n' + gl.getProgramInfoLog(p));
+  const u = {};
+  const n = gl.getProgramParameter(p, gl.ACTIVE_UNIFORMS);
+  for (let i = 0; i < n; i++) { const name = gl.getActiveUniform(p, i).name; u[name] = gl.getUniformLocation(p, name); }
+  return { p, u };
+}
+// Offscreen target with one or more colour attachments.
+function target(w, h, count = 1) {
+  const fb = gl.createFramebuffer();
+  gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
+  const tex = [];
+  for (let i = 0; i < count; i++) {
+    const t = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, t);
+    gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA8, w, h);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0 + i, gl.TEXTURE_2D, t, 0);
+    tex.push(t);
+  }
+  gl.drawBuffers(tex.map((_, i) => gl.COLOR_ATTACHMENT0 + i));
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  return { fb, tex, w, h, free() { gl.deleteFramebuffer(fb); tex.forEach(t => gl.deleteTexture(t)); } };
+}
+function draw(prog, out, uniforms = {}, textures = {}) {
+  gl.bindFramebuffer(gl.FRAMEBUFFER, out ? out.fb : null);
+  gl.viewport(0, 0, out ? out.w : canvas.width, out ? out.h : canvas.height);
+  gl.useProgram(prog.p);
+  let unit = 0;
+  for (const [k, t] of Object.entries(textures)) {
+    gl.activeTexture(gl.TEXTURE0 + unit); gl.bindTexture(gl.TEXTURE_2D, t);
+    gl.uniform1i(prog.u[k], unit++);
+  }
+  for (const [k, v] of Object.entries(uniforms)) {
+    const loc = prog.u[k]; if (!loc) continue;
+    if (typeof v === 'number') gl.uniform1f(loc, v);
+    else if (v.length === 2) gl.uniform2fv(loc, v);
+    else if (v.length === 3) gl.uniform3fv(loc, v);
+    else gl.uniform4fv(loc, v);
+  }
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+}
+
+// ---------- programs & targets ----------
+const P = {
+  scene: program('fs-scene'), show: program('fs-show'), flowView: program('fs-flowview'),
+  flowSmooth: program('fs-flowsmooth'), kuwahara: program('fs-kuwahara'), dabs: program('fs-dabs'), impasto: program('fs-impasto'),
+};
+gl.bindVertexArray(gl.createVertexArray());
+
+let T = {}, dprNow = 1;
+const SCENE_SCALE = 0.5;   // the ray-marched scene is by far the costliest pass
+const MAX_FPS = 20;        // the scene barely moves; no need for 60
+const RELIEF = 0.75;       // how strongly paint thickness shows in the lighting
+const LIGHT_DIR = [0.55, 0.45, 0.7];   // from the upper right, where the sun is
+let lastTime = 0;
+function resize() {
+  const dpr = Math.min(window.devicePixelRatio || 1, 1.5);   // the ray-marched scene is the costly part
+  canvas.width = Math.round(innerWidth * dpr);
+  canvas.height = Math.round(innerHeight * dpr);
+  Object.values(T).forEach(t => t.free());
+  const w = canvas.width, h = canvas.height;
+  const sw = Math.round(w * SCENE_SCALE), sh = Math.round(h * SCENE_SCALE);
+  T = {
+    scene: target(sw, sh, 2),   // [0] colour, [1] raw flow — reduced resolution, the painting hides it
+    flow: target(sw, sh, 1),    // smoothed flow
+    patches: target(w, h, 1),   // Kuwahara output, full resolution
+    strokes: target(w, h, 2),   // brush dabs: [0] colour, [1] packed height
+  };
+  dprNow = dpr;
+}
+addEventListener('resize', resize);
+resize();
+
+// ---------- stages ----------
+// Each stage is a view of the pipeline. Later stages will add passes; earlier views stay available.
+const STAGES = [
+  { key: '1', name: 'scene', show: () => draw(P.show, null, {}, { uTex: T.scene.tex[0] }) },
+  { key: '2', name: 'flow', show: () => draw(P.flowView, null,
+      { uRes: [canvas.width, canvas.height], uCell: 16 * dprNow },
+      { uScene: T.scene.tex[0], uFlow: T.scene.tex[1] }) },
+  { key: '3', name: 'patches', show: () => draw(P.show, null, {}, { uTex: T.patches.tex[0] }) },
+  { key: '4', name: 'strokes', show: () => draw(P.show, null, {}, { uTex: T.strokes.tex[0] }) },
+  { key: '5', name: 'impasto', show: () => draw(P.impasto, null,
+      { uRes: [canvas.width, canvas.height], uDpr: dprNow, uRelief: RELIEF, uLight: LIGHT_DIR, uTime: lastTime },
+      { uColor: T.strokes.tex[0], uHeight: T.strokes.tex[1] }) },
+];
+let view = STAGES.length - 1;
+const hud = document.getElementById('hud');
+function renderHud() {
+  hud.innerHTML = '';
+  STAGES.forEach((s, i) => {
+    const b = document.createElement('button');
+    b.textContent = `${s.key} · ${s.name}`;
+    b.className = i === view ? 'on' : '';
+    b.onclick = () => { view = i; renderHud(); dirty = true; };
+    hud.appendChild(b);
+  });
+}
+addEventListener('keydown', e => {
+  const i = STAGES.findIndex(s => s.key === e.key);
+  if (i >= 0) { view = i; renderHud(); dirty = true; }
+});
+renderHud();
+
+// ---------- frame ----------
+const t0 = performance.now();
+let last = -1e9, dirty = true;
+addEventListener('resize', () => { dirty = true; });
+function frame(now) {
+  requestAnimationFrame(frame);
+  if (!dirty && now - last < 1000 / MAX_FPS) return;
+  last = now; dirty = false;
+  const time = (now - t0) / 1000;
+  lastTime = time;
+  const sceneTexel = [1 / T.scene.w, 1 / T.scene.h];
+  const screenTexel = [1 / canvas.width, 1 / canvas.height];
+  draw(P.scene, T.scene, { uRes: [T.scene.w, T.scene.h], uTime: time });
+  if (view >= 2) {
+    draw(P.flowSmooth, T.flow, { uTexel: sceneTexel, uStep: 3 * dprNow * SCENE_SCALE }, { uFlow: T.scene.tex[1] });
+    draw(P.kuwahara, T.patches, { uTexel: screenTexel, uRadius: 9 * dprNow }, { uScene: T.scene.tex[0], uFlow: T.flow.tex[0] });
+  }
+  if (view >= 3) {
+    draw(P.dabs, T.strokes, { uRes: [canvas.width, canvas.height], uDpr: dprNow }, { uPatches: T.patches.tex[0], uFlow: T.flow.tex[0] });
+  }
+  STAGES[view].show();
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
